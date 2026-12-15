@@ -13,11 +13,10 @@ ARC.inspectUnit = nil
 ARC.inspectStartedAt = 0
 
 local function UnitInspectable(unit)
-    -- Be defensive: not every one of these APIs is guaranteed to exist, and
     -- Missing optional APIs are tolerated; failed range checks are not.
     if not unit or not UnitExists(unit) then return false end
     if UnitIsPlayer and not UnitIsPlayer(unit) then return false end
-    if UnitIsConnected and not UnitIsConnected(unit) then return false end
+    if not I.IsOnline(unit) then return false end
     if UnitIsVisible and not UnitIsVisible(unit) then return false end
     if CanInspect then
         local ok, result = pcall(CanInspect, unit)
@@ -30,6 +29,7 @@ local function QueueInspectCandidates()
     if not NotifyInspect then return end
     wipe(ARC.inspectQueue)
     local now = GetTime()
+    local priority = 0
     for _, unit in ipairs(GetGroupUnits()) do
         if not UnitIsUnit(unit, "player") and UnitExists(unit) then
             local fullName = GetUnitIdentity(unit)
@@ -37,7 +37,12 @@ local function QueueInspectCandidates()
             if e and ((not e.lastGearScan) or (now - e.lastGearScan) > 60) then
                 local lastTry = e.lastInspectAttempt or 0
                 if (now - lastTry) > ARC.INSPECT_RETRY_GAP and UnitInspectable(unit) then
-                    ARC.inspectQueue[#ARC.inspectQueue + 1] = unit
+                    if e.gearChanged then
+                        priority = priority + 1
+                        table.insert(ARC.inspectQueue, priority, unit)
+                    else
+                        ARC.inspectQueue[#ARC.inspectQueue + 1] = unit
+                    end
                 end
             end
         end
@@ -63,23 +68,29 @@ local function ScanRequest(request)
     end
     local e = request.entry
     ARC:ExpirePeerReport(e)
+    if request.superseded then
+        FinishRequest(request, "cancelled")
+        return
+    end
     if e.specSource ~= "comm" and GetInspectSpecialization then
         local resolvedSpec = false
         local specOK, specID = pcall(GetInspectSpecialization, request.unit)
-        if specOK and tonumber(specID) and specID > 0 and GetSpecializationInfoByID then
+        specID = specOK and tonumber(specID) or nil
+        if specID and specID > 0 and GetSpecializationInfoByID then
             local infoOK, id, name, _, icon, _, role = pcall(GetSpecializationInfoByID, specID)
             if infoOK and id then
                 e.specID, e.specName, e.specIcon, e.specSource = id, name, icon, "inspect"
-                e.role = role
+                e.specRole = role
+                if request.kind == "manual" then e.role = role end
                 resolvedSpec = true
             end
         end
-        if not resolvedSpec then e.specID, e.specName, e.specIcon, e.specSource = nil, nil, nil, nil end
+        if not resolvedSpec then e.specID, e.specName, e.specIcon, e.specSource, e.specRole = nil, nil, nil, nil, nil end
     end
     local level = ARC:AnalyzeUnitGear(request.unit, e)
     if ARC.ScanTalents then ARC:ScanTalents(request.unit, e, true) end
     if ARC.ScanSelfBuffs then e.selfBuffs = ARC:ScanSelfBuffs(request.unit, e) end
-    if level and (request.kind == "manual" or not e.hasARC or e.commExpired) then e.ilvl, e.ilvlApprox = level, true end
+    if level and (request.kind == "manual" or not e.ilvl or e.ilvlApprox) then e.ilvl, e.ilvlApprox = level, true end
     if e.gear and e.gear.scanned and not e.gear.validationPending then
         FinishRequest(request, "complete", "Snapshot captured. Use Refresh after equipment changes.")
     end

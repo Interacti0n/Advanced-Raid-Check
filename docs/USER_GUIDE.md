@@ -34,7 +34,7 @@ name. `ARC.toc`, `/arc`, `ARC_DB`, frame names and the `ARC1` communication
 prefix intentionally remain stable.
 
 ARC has no required library dependencies. When ElvUI is loaded, ARC adopts its
-frame template, media colors, fonts, buttons, row highlights and icon borders.
+frame template, media colors, fonts, buttons and row highlights.
 The main and raid-setup Options controls also use the available ElvUI handlers.
 
 ## Main window
@@ -46,8 +46,10 @@ The top banner combines raid-setup validation with the overall pull verdict:
 - **CHECK INCOMPLETE** — no confirmed problem exists, but required data is
   unavailable or still being collected.
 
-Offline, dead and AFK players block the pull verdict. ARC does not count
-unavailable aura data as a missing flask or food.
+Offline, dead and AFK players block the pull verdict. A confirmed mismatch
+with your configured raid settings appears first and blocks the pull. If
+the requested setup cannot be verified, the check stays incomplete. ARC
+does not count unavailable aura data as a missing flask or food.
 
 The roster shows ready state, role, specialization, consumables, raid buffs,
 gear, talents, class readiness, Healthstones and ARC client state. Hover a row
@@ -57,8 +59,9 @@ unavailable data. The row tooltip also shows aura, gear and ARC-report ages;
 unavailable timestamps are omitted rather than implying fresh data.
 
 The 25-player roster scrolls and caps its height to the current screen and ARC
-scale. The footer shows inspect progress as scanned/total plus waiting or
-unavailable players. Hover the Stam, Stat, Crit or Mast header to see the
+scale. The footer shows verified gear checks out of the roster total, with
+separate counts for waiting, unavailable and unverified players.
+Hover the Stam, Stat, Crit or Mast header to see the
 detected source of that raid buff.
 
 Options includes a **Window Opacity** slider from 20% to 100%. It changes only
@@ -137,12 +140,16 @@ Options scrolls through **General**, **Appearance**, **Raid checks** and
 **Session tracking**. Language is per character; the other controls remain
 account-wide. ElvUI styling includes buttons, inputs, sliders and the scrollbar.
 
-Trash inactivity has three numeric settings: **Join grace** (default 15),
-**Activity gap** (7) and **Revival grace** (30 seconds). Enter whole seconds and
+The default trash inactivity settings are **Join grace** (5 seconds),
+**Activity gap** (7 seconds) and **Revival grace** (30 seconds). Enter whole seconds and
 click the nearby **Apply** or press Enter. Join/activity allow 1–60; revival
 allows 0–120. Invalid input leaves all three previous values unchanged; Escape
 restores saved values. Limits apply to the next new session, not the active or
-historical report. See [Session reports](SESSION_REPORT.md#trash-inactivity).
+historical report. During a raid, the text below the fields shows both the
+current and next session limits. Join grace also sets the shortest pack included in player
+statistics. At five seconds the full interval counts. Shorter fights only add
+to raid trash totals. The update changes a saved 15-second join grace to 5
+once. See [Session reports](SESSION_REPORT.md#trash-inactivity).
 
 ## Standalone ARC Check
 
@@ -198,24 +205,50 @@ session when you enter a raid instance and saves it after you remain outside for
 30 seconds on a normal departure. A grouped ghost outside keeps the session;
 after revival outside, a two-minute return grace applies. Leaving the group
 uses the normal exit grace. `/reload` resumes the session and safely restores
-or interrupts open boss attempts rather than creating false results. Automatic
+or interrupts open boss attempts. An automatic session saved more than
+15 minutes ago closes at its last observation when you return. Automatic
 tracking can be disabled in Options and manual start/end commands remain.
 
 The summary shows **Session X / Y** while Previous/Next browses retained
-sessions. **Delete Report** permanently removes the selected completed report
-after confirmation; ARC never allows deletion of the active session.
+sessions. The selection stays on the report you are reading when a raid ends.
+**Delete Report** permanently removes the selected completed report after
+confirmation. ARC never allows deletion of the active session.
 
 The **Players** table shows attendance, offline time, trash inactivity, boss
 pulls and deaths. A failed boss pull lasting at most 60 seconds with no more
 than five distinct player deaths is shown as **Reset** rather than **Wipe**.
 Trash idle is green through 5%, yellow through 30% and red
-above 30% of eligible trash time. Hover Deaths for boss/trash/other and first-
-death totals. **Bosses** groups and expands attempts; **Export** provides the
-copyable summary. **Loot** groups chronological boss rewards, bonus-roll
+above 30% of eligible trash time. Hover **Trash idle** to see the time used
+for the percentage and the longest gap. **Missed** shows packs without any
+recorded personal action out of the full packs the player could participate in.
+Click the header to sort by missed count. Hover either trash column for the
+direct and passive-only breakdown. A dash means no qualifying data.
+**Deaths** shows the count and time dead, including time as a ghost. Hover it
+for boss, trash, other and first-death totals. **RC fails** shows failed checks
+out of those observed for that player. Hover for declines, no replies and
+offline results. **Bosses** groups
+attempts and shows elapsed time on the current pull. Click a boss or loot
+recipient again to collapse the details. Open or refresh **Export** for a
+copyable snapshot. **Loot** groups chronological boss rewards, bonus-roll
 results and epic trash drops under every player. Expand a player and hover an
 item icon for its exact saved tooltip; Shift-click can insert the link into
 chat. Empty bonus rolls require ARC on that player. ARC keeps completed
 sessions for fourteen days and then removes them permanently.
+
+### Send a player table
+
+1. Open `/arc session`, choose the report and sort **Players** as desired.
+2. Open **Chat** and tick the columns to include. Names are always included.
+   **Split deaths** adds boss, trash and other values to the selected death columns.
+3. Choose **Whisper** and type a name or click **Use target**. Group options
+   include **Raid**, **Party**, **Instance**, **Guild** and **Say**.
+4. Review the destination, message count and preview. This is the text seen
+   by players without ARC. Use **Refresh** for a fresh snapshot, **Send** to
+   start and **Stop** to cancel remaining messages. Longer tables use
+   numbered messages, keeping each player's statistics together.
+5. In a supported chat window, ARC 1.11.0 or newer displays one **View report**
+   link. Click to open a sortable table. **Incomplete report** means some
+   messages are still missing. Received reports stay separate from your history.
 
 See [Session reports](SESSION_REPORT.md) for exact timing and caveats.
 
@@ -238,8 +271,8 @@ See [Session reports](SESSION_REPORT.md) for exact timing and caveats.
 | `/arc session end` | Finish and save the active session |
 | `/arc help` | Print the command list |
 
-Most settings are stored account-wide in `ARC_DB`. The language choice is
-stored per character in `ARC_CharDB`: Automatic follows a supported game-client
+Most settings are stored account-wide in `ARC_DB`. Language and chat columns
+are stored per character in `ARC_CharDB`. Automatic follows a supported game-client
 locale and otherwise uses English; English (`enGB` and `enUS`), Slovak and
 Czech are available. Updates migrate older account settings in place and
 preserve session history. Installing an older ARC over a newer saved database

@@ -152,18 +152,20 @@ Do not replace R1: earlier clients still read its talent/weapon fields.
 ## Roster refresh, expiry and reminders
 
 The visible roster updates ready status, connection, death and visibility every
-second. `UNIT_AURA` refreshes only the affected player immediately; roster/pet
-events are likewise targeted. A full refresh remains every five seconds as a
+second. Changes from `UNIT_AURA` and peer reports are batched for the next
+frame. The roster reuses each player's checks and one group Healthstone
+supplier lookup per render. A full refresh remains every five seconds as a
 safety net for private-server clients that omit an event. Inspect requests keep
-their existing queue/rate limits. The footer reports completed versus total gear
-scans and separately identifies waiting or unavailable players.
+their queue and rate limits. The footer counts verified gear checks and
+separates waiting, unavailable and unverified players.
 
 `PLAYER_FLAGS_CHANGED` updates AFK immediately. The name gains `(afk)`, the row
 turns amber and AFK is a confirmed pull blocker. Offline and dead players are
 also blockers. The top banner reports READY TO PULL only with no confirmed or
 unverified findings; confirmed failures produce NOT READY and take color
-priority, while otherwise unknown data produces CHECK INCOMPLETE. Raid setup
-status remains on the banner's second line and can independently make it red.
+priority, while otherwise unknown data produces CHECK INCOMPLETE. A confirmed
+raid setup mismatch takes the first line and blocks a ready verdict. Unknown
+settings count as incomplete when a setup check is configured.
 
 Timed flask and food auras warn at five minutes remaining. They keep their real
 icons but turn amber; missing remains red and unavailable remains unknown. The

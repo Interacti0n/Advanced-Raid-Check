@@ -3,6 +3,7 @@ import argparse
 import hashlib
 from pathlib import Path
 import re
+from textwrap import dedent
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,7 +56,7 @@ def manifest(root, tag=""):
         raise ValueError("The first changelog section must describe the TOC version")
     # The install ZIP deliberately excludes README, docs, tests and build tooling.
     # The third-party catalog's MIT notice is embedded in Core/ARC_Gear.lua.
-    notes = "# ARC — Advanced Raid Check " + version + "\n\n" + sections[2].strip() + (
+    notes = "# ARC — Advanced Raid Check " + version + "\n\n" + dedent(sections[2]).strip() + (
         "\n\nInstall the attached ARC ZIP into Interface/AddOns (ARC/ARC.toc). "
         "Fully exit and restart WoW after updating; /reload may retain an old file list.\n"
     )

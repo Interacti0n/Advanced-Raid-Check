@@ -232,9 +232,12 @@ for line in (tocText .. "\n"):gmatch("(.-)\n") do
 end
 assert(files[1] == "Core/ARC_Core.lua" and files[#files] == "ARC.lua", "Invalid TOC load order")
 assert(seen["UI/ARC_PlayerCheck.lua"], "Player check must be included in ARC.toc")
+assert(seen["UI/ARC_SessionChat.lua"], "Chat preview must be included in ARC.toc")
+assert(seen["Core/ARC_Report.lua"] and seen["UI/ARC_SharedReport.lua"], "Shared reports must be included in ARC.toc")
 for _, file in ipairs(files) do
     if not staleTOC or (file ~= "Locales/ARC_Localization.lua" and file ~= "Locales/ARC_Locales_SK.lua" and
-        file ~= "Locales/ARC_Locales_CZ.lua" and file ~= "UI/ARC_PlayerCheck.lua" and file ~= "Core/ARC_Session.lua") then
+        file ~= "Locales/ARC_Locales_CZ.lua" and file ~= "UI/ARC_PlayerCheck.lua" and file ~= "Core/ARC_Session.lua"
+        and file ~= "UI/ARC_SessionChat.lua" and file ~= "Core/ARC_Report.lua" and file ~= "UI/ARC_SharedReport.lua") then
         assert(loadfile(file))("ARC")
     end
 end
@@ -451,6 +454,14 @@ test("remote inspect spec API errors degrade to unverified", function()
     GetInspectSpecialization, GetSpecializationInfoByID = oldInspectSpec, oldSpecInfo
     assert(not f.busy and not f.entry.specID and f.entry.gear.scanned)
     assert(not f.entry.gear.auditComplete and contents(f):find("not evaluated", 1, true))
+end)
+test("inspect accepts specialization IDs returned as numeric strings", function()
+    local f = start(); step()
+    local original = GetInspectSpecialization
+    GetInspectSpecialization = function() return "62" end
+    ARC.OnInspectReady("A")
+    GetInspectSpecialization = original
+    assert(not f.busy and f.entry.specID == 62 and f.entry.gear.expectedPrimary == "INT")
 end)
 test("target change during request rejects old result", function()
     local f = start(); step(); units.target = bob; ARC.OnInspectReady("A")
@@ -2056,6 +2067,42 @@ test("mage brilliance and hunter pet howl variants count as crit buffs", functio
     end
 end)
 
+test("Dark Intent covers Stamina through spell ID or server name fallback", function()
+    for _, aura in ipairs({ { "Dunkle Absichten", 109773 }, { "Dark Intent", 0 } }) do
+        withGlobals({ UnitBuff = function(_, index)
+            if index == 1 then return aura[1], nil, "dark-intent", 0, nil, 0, 0, "player", nil, nil, aura[2] end
+        end }, function()
+            local buffs = ARC.Internal.ScanUnitBuffs("player")
+            assert(buffs.sta and buffs.staName == aura[1] and buffs.staIcon == "dark-intent")
+            assert(buffs.staSource == "Me-Realm" and not buffs.crit)
+        end)
+    end
+    withGlobals({ UnitBuff = function(_, index)
+        if index == 1 then return "Dark Intent", nil, "dark-intent", 0, nil, 0, 0, "unavailable-caster", nil, nil, 109773 end
+    end, UnitFullName = function() error("caster identity unavailable") end }, function()
+        local buffs = ARC.Internal.ScanUnitBuffs("player")
+        assert(buffs.sta and not buffs.staSource)
+    end)
+end)
+
+test("returning into range requires a fresh aura scan", function()
+    menuStart(); units.party1 = alice
+    withGlobals({ IsInGroup = function() return true end, GetNumGroupMembers = function() return 2 end }, function()
+        ARC:RefreshRoster()
+        local entry = assert(ARC.roster["Alice-Realm"])
+        assert(entry.auraDataAvailable and entry.flask)
+        alice.visible = false
+        ARC:RefreshRosterStatus()
+        assert(not entry.auraDataAvailable and not entry.buffs)
+        alice.visible = true
+        ARC:RefreshRosterStatus()
+        assert(ARC:GetConsumableStatus(entry, "flask") == "unknown")
+        ARC:RefreshRoster()
+        assert(entry.auraDataAvailable and entry.flask)
+    end)
+    units.party1 = nil
+end)
+
 test("food accepts MoP Well Fed IDs without classifying unrelated auras", function()
     for _, spellID in ipairs({ 104264, 104283, 146804, 146808 }) do
         withGlobals({ UnitBuff = function(_, index)
@@ -2208,12 +2255,12 @@ test("raid sessions track attendance, tables, strict trash inactivity and boss p
             end
         end
         KeepTrashActive(12, "NPC1")
-        assert(member.trashInactiveSeconds == 12, "Crossing 10s must retroactively include the full inactive interval")
-        ARC:SessionCombatLog(now, "SPELL_CAST_SUCCESS", false, "A", "Alice", 0, 0, nil, nil)
+        assert(member.trashInactiveSeconds == 12, "Crossing the join grace must credit the full interval")
+        ARC:SessionCombatLog(now, "SPELL_CAST_SUCCESS", false, "A", "Alice", 0, 0, "NPC1", "Trash Mob")
         KeepTrashActive(4, "NPC1")
         assert(member.trashInactiveSeconds == 12, "Activity resets the inactivity timer")
         KeepTrashActive(2, "NPC1")
-        assert(member.trashInactiveSeconds == 12, "Six seconds must stay below the ten-second threshold")
+        assert(member.trashInactiveSeconds == 12, "Six seconds must stay below the seven-second threshold")
         KeepTrashActive(5, "NPC1")
         assert(member.trashInactiveSeconds == 23)
         ARCEventFrame.scripts.OnEvent(ARCEventFrame, "PLAYER_REGEN_ENABLED")
@@ -2256,9 +2303,9 @@ test("raid sessions track attendance, tables, strict trash inactivity and boss p
         local report = ARC:GetSessionReportText()
         assert(report:find("Siege of Orgrimmar", 1, true) and report:find("Sha of Pride | KILL", 1, true))
         assert(not report:find("AFK flag", 1, true) and report:find("trash idle 33s / 100%", 1, true))
-        assert(report:find("15s to join, 7s between personal actions, 30s recovery", 1, true))
+        assert(report:find("5s to join, 7s between personal actions, 30s recovery", 1, true))
         ARC:ShowSessionReport()
-        assert(ARC.sessionFrame:IsShown() and ARC.sessionFrame.text:GetText():find("ARC RAID SESSION REPORT", 1, true))
+        assert(ARC.sessionFrame:IsShown() and not ARC.sessionFrame.text:GetText(), "Export should be lazy")
         assert(ARC.sessionFrame.summary:GetText():find("Session 1 / 1", 1, true))
         assert(ARC.sessionFrame.delete:IsShown(), "A completed report must be deletable")
         assert(ARC.sessionFrame.playersScroll:IsShown() and ARC.sessionFrame.playerRows[1])
@@ -2267,6 +2314,10 @@ test("raid sessions track attendance, tables, strict trash inactivity and boss p
             if row.member == member then aliceRow = row; break end
         end
         assert(aliceRow and aliceRow.cells[4]:GetText():find("100%%") and aliceRow.cells[4].textColor[1] == 1)
+        aliceRow.idleHover.scripts.OnEnter(aliceRow.idleHover)
+        local idleTooltip = table.concat(GameTooltip.tooltipLines or {}, " ")
+        assert(idleTooltip:find("Eligible trash time: 33s", 1, true) and idleTooltip:find("Longest trash idle: 12s", 1, true))
+        aliceRow.idleHover.scripts.OnLeave(aliceRow.idleHover)
         aliceRow.deathHover.scripts.OnEnter(aliceRow.deathHover)
         local deathTooltip = table.concat(GameTooltip.tooltipLines or {}, " ")
         assert(deathTooltip:find("Boss: 1", 1, true) and deathTooltip:find("First deaths: 1", 1, true))
@@ -2276,6 +2327,7 @@ test("raid sessions track attendance, tables, strict trash inactivity and boss p
         ARC.sessionFrame.bossRows[1].scripts.OnClick(ARC.sessionFrame.bossRows[1])
         assert(ARC.sessionFrame.bossRows[2]:IsShown() and ARC.sessionFrame.bossRows[2].cells[1]:GetText():find("#1", 1, true))
         ARC.sessionFrame.tabs.export.scripts.OnClick()
+        assert(ARC.sessionFrame.text:GetText():find("ARC RAID SESSION REPORT", 1, true))
         assert(ARC.sessionFrame.scroll:IsShown() and ARC.sessionFrame.select:IsShown())
         ARC.sessionFrame.delete.scripts.OnClick()
         assert(shownPopup and shownPopup.which == "ARC_DELETE_SESSION_REPORT" and shownPopup.data == session)
@@ -2582,6 +2634,26 @@ test("expired peer data gives way to inspect and fresh reports recover", functio
     end)
 end)
 
+test("unavailable peer fields clear stale values and allow inspect fallback", function()
+    menuStart(); units.party1 = alice
+    withGlobals({ IsInGroup = function() return true end, GetNumGroupMembers = function() return 2 end }, function()
+        ARC.Internal.HandleCommMessage("Alice-Realm", "1.10.1^Alice-Realm^62^510^90^80")
+        local entry = assert(ARC.roster["Alice-Realm"])
+        assert(entry.ilvl == 510 and entry.durPct == 90 and entry.specSource == "comm")
+        entry.gear, entry.lastGearScan = { scanned = true }, now
+        ARC.Internal.HandleCommMessage("Alice-Realm", "1.10.1^Alice-Realm^0^0^-1^-1")
+        assert(not entry.ilvl and not entry.durPct and not entry.durWorst)
+        assert(not entry.specID and not entry.gear and not entry.lastGearScan)
+        ARC.QueueInspectCandidates(); step(); ARC.OnInspectReady("A")
+        assert(entry.ilvl and entry.ilvlApprox and entry.specSource == "inspect")
+        local approximation = entry.ilvl
+        ARC.Internal.HandleCommMessage("Alice-Realm", "1.10.1^Alice-Realm^0^0^-1^-1")
+        entry.lastComm = now - 121; ARC:ExpirePeerReport(entry)
+        assert(entry.ilvl == approximation and entry.specSource == "inspect")
+    end)
+    units.party1 = nil
+end)
+
 test("uncached profession gems do not become missing Jewelcrafting bonuses", function()
     start(); gemCold = true
     local overrides = { [1] = { gems = { 83150, 83150 } } }
@@ -2640,25 +2712,29 @@ test("trash intervals close on activity and pack end without double counting", f
         local function damage(name)
             ARC:SessionCombatLog(now, "SPELL_DAMAGE", false, name == "Alice" and "A" or "SELF", name, 0, 0, "NPC-TEST", "Trash")
         end
+        local function advance(seconds)
+            while seconds > 5 do now = now + 5; damage("Me"); seconds = seconds - 5 end
+            now = now + seconds
+        end
         local function near(actual, expected) assert(math.abs(actual - expected) < 0.0001, tostring(actual) .. " ~= " .. expected) end
         damage("Alice")
-        now = now + 9.8; damage("Me"); ARC:TickTrashInactivity()
+        advance(9.8); damage("Me"); ARC:TickTrashInactivity()
         near(member.trashInactiveSeconds, 0)
         now = now + 0.5; damage("Alice")
         near(member.trashInactiveSeconds, 10.3)
         ARC:TickTrashInactivity(); ARC:TickTrashInactivity()
         near(member.trashInactiveSeconds, 10.3)
-        now = now + 10.1; damage("Me"); ARC:TickTrashInactivity()
+        advance(10.1); damage("Me"); ARC:TickTrashInactivity()
         near(member.trashInactiveSeconds, 20.4)
         now = now + 0.5; damage("Alice"); ARC:TickTrashInactivity()
         near(member.trashInactiveSeconds, 20.9)
-        now = now + 10.2; damage("Me")
+        advance(10.2); damage("Me")
         ARC:EndTrashCombat(now)
         near(member.trashInactiveSeconds, 31.1)
         near(member.trashEligibleSeconds, 31.1)
         ARC:TickTrashInactivity(); near(member.trashInactiveSeconds, 31.1)
         damage("Alice")
-        now = now + 9; damage("Me"); ARC:EndTrashCombat(now)
+        advance(9); damage("Me"); ARC:EndTrashCombat(now)
         near(member.trashInactiveSeconds, 31.1)
         damage("Alice")
         now = now + 7; ARC:TickTrashInactivity()
@@ -2667,6 +2743,28 @@ test("trash intervals close on activity and pack end without double counting", f
         ARC:EndRaidSession()
     end)
     units.party1 = nil
+end)
+
+test("new combat cannot extend a trash pack past its evidence or death deadline", function()
+    menuStart(); ARC:Hide()
+    withGlobals({ IsInGroup = function() return true end }, function()
+        assert(ARC:StartRaidSession())
+        local session = ARC.activeSession
+        local function hit(guid)
+            ARC:SessionCombatLog(now, "SPELL_DAMAGE", false, "SELF", "Me", 0, 0, guid, "Trash")
+        end
+        hit("PACK-1")
+        now = now + 2; hit("PACK-1")
+        now = now + 7; hit("PACK-2")
+        assert(session.trashCombats == 1 and session.trashCombatSeconds == 2)
+        assert(ARC.trashCombatStartedAt == now and not ARC.trashEnemies["PACK-1"])
+        now = now + 2
+        ARC:SessionCombatLog(now, "UNIT_DIED", false, nil, nil, 0, 0, "PACK-2", "Trash")
+        now = now + 1.5; hit("PACK-3")
+        assert(session.trashCombats == 2 and session.trashCombatSeconds == 4)
+        assert(ARC.trashCombatStartedAt == now)
+        ARC:EndRaidSession(); ARC_DB.sessions = {}
+    end)
 end)
 test("raid setup retains its independent red and amber banner tones", function()
     menuStart(); ARC:Show()
@@ -2728,12 +2826,17 @@ test("ghost runback preserves automatic sessions but a real departure still clos
         ARC_DB.autoSessions, ARC_DB.sessions, ARC_DB.autoSessionSuppressedKey = true, {}, nil
         ARC.activeSession, ARC_DB.activeSession, ARC.autoOutsideSince = nil, nil, nil
         ARC:UpdateAutoSession(); local session = assert(ARC.activeSession)
+        local function hit() ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"SELF","Me",0,0,"NPC","Trash") end
+        hit(); assert(ARC.trashCombatStartedAt)
         dead, inside = true, false
         ARC:UpdateAutoSession(); now=now+90; ARC:UpdateAutoSession()
+        hit(); assert(not ARC.trashCombatStartedAt)
         assert(ARC.activeSession == session)
         dead=false; ARC:UpdateAutoSession(); now=now+31; ARC:UpdateAutoSession()
+        hit(); assert(not ARC.trashCombatStartedAt)
         assert(ARC.activeSession == session, "A recently revived player gets extra return time")
         inside=true; ARC:UpdateAutoSession(); assert(not session.returningFromWipe)
+        hit(); assert(ARC.trashCombatStartedAt)
         inside, grouped=false,false; ARC:UpdateAutoSession(); now=now+30; ARC:UpdateAutoSession()
         assert(not ARC.activeSession and #ARC_DB.sessions == 1)
     end)
@@ -2797,24 +2900,129 @@ test("trash join, active and revival windows exclude dead time without double co
         local function hit(name)
             ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,name == "Alice" and "A" or "SELF",name,0,0,"NPC-TOLERANCE","Trash")
         end
-        local function wait(seconds) now=now+seconds; hit("Me"); ARC:TickTrashInactivity() end
+        local function wait(seconds)
+            while seconds > 5 do now=now+5; hit("Me"); seconds=seconds-5 end
+            now=now+seconds; hit("Me"); ARC:TickTrashInactivity()
+        end
         local function near(value,expected) assert(math.abs(value-expected)<0.001,tostring(value).." ~= "..expected) end
-        hit("Me"); wait(14.9); near(member.trashInactiveSeconds,0)
-        wait(0.2); near(member.trashInactiveSeconds,15.1)
-        hit("Alice"); wait(6.9); near(member.trashInactiveSeconds,15.1)
-        wait(0.2); near(member.trashInactiveSeconds,22.2)
-        ARC:TickTrashInactivity(); near(member.trashInactiveSeconds,22.2)
+        hit("Me"); wait(4.9); near(member.trashInactiveSeconds,0)
+        wait(0.2); near(member.trashInactiveSeconds,5.1)
+        hit("Alice"); wait(6.9); near(member.trashInactiveSeconds,5.1)
+        wait(0.2); near(member.trashInactiveSeconds,12.2)
+        ARC:TickTrashInactivity(); near(member.trashInactiveSeconds,12.2)
         alice.dead=true
         ARC:SessionCombatLog(now,"UNIT_DIED",false,nil,nil,0,0,"A","Alice")
-        wait(10); near(member.trashInactiveSeconds,22.2)
+        wait(10); near(member.trashInactiveSeconds,12.2)
         alice.dead=false; wait(1)
-        wait(29.9); near(member.trashInactiveSeconds,22.2)
-        wait(0.2); near(member.trashInactiveSeconds,22.2)
-        wait(6.9); near(member.trashInactiveSeconds,29.2)
-        ARC:EndTrashCombat(now); near(member.trashInactiveSeconds,29.2)
+        wait(29.9); near(member.trashInactiveSeconds,12.2)
+        wait(0.2); near(member.trashInactiveSeconds,12.2)
+        wait(7); near(member.trashInactiveSeconds,19.3)
+        ARC:EndTrashCombat(now); near(member.trashInactiveSeconds,19.3)
+        near(member.trashEligibleSeconds,19.3)
         ARC:EndRaidSession()
     end)
     units.party1=nil; alice.dead=false; ARC_DB.sessions={}
+end)
+
+test("healer gaps need later hostile evidence and cannot include the pack timeout", function()
+    menuStart(); units.party1=alice
+    withGlobals({IsInGroup=function() return true end, GetNumGroupMembers=function() return 2 end}, function()
+        assert(ARC:StartRaidSession())
+        local member=ARC.activeSession.members["Alice-Realm"]
+        local function hit() ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"SELF","Me",0,0,"NPC","Trash") end
+        local function heal() ARC:SessionCombatLog(now,"SPELL_HEAL",false,"A","Alice",0,0,"SELF","Me") end
+        hit(); heal()
+        now=now+5; hit()
+        now=now+2; heal(); ARC:TickTrashInactivity()
+        assert(member.trashInactiveSeconds==0 and member.trashEligibleSeconds==5)
+        now=now+1; hit(); ARC:TickTrashInactivity(); ARC:TickTrashInactivity()
+        assert(member.trashInactiveSeconds==7 and member.trashEligibleSeconds==8)
+        now=now+5; hit()
+        now=now+1; heal()
+        now=now+5; ARC:TickTrashInactivity()
+        assert(not ARC.trashCombatStartedAt)
+        assert(member.trashInactiveSeconds==7 and member.trashEligibleSeconds==13)
+        ARC:EndRaidSession()
+    end)
+    units.party1=nil; ARC_DB.sessions={}
+end)
+
+test("friendly events, hostile players and evades cannot sustain a pack or mask inactivity", function()
+    menuStart(); units.party1=alice
+    withGlobals({IsInGroup=function() return true end, GetNumGroupMembers=function() return 2 end}, function()
+        assert(ARC:StartRaidSession())
+        local function ignored()
+            ARC:SessionCombatLog(now,"SPELL_DISPEL",false,"A","Alice",0,0,"ALLY","Friend",0x518,0)
+            ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"A","Alice",0,0,"PVP","Player",0x548,0)
+            ARC:SessionCombatLog(now,"SWING_DAMAGE",false,"PVP","Player",0x548,0,"SELF","Me",0,0)
+            ARC:SessionCombatLog(now,"SWING_MISSED",false,"A","Alice",0,0,"NPC","Mob",0xa48,0,"EVADE")
+            ARC:SessionCombatLog(now,"SPELL_MISSED",false,"A","Alice",0,0,"NPC","Mob",0xa48,0,123,"Hit",1,"EVADE")
+        end
+        ignored(); assert(not ARC.trashCombatStartedAt)
+        for i=0,3 do
+            ARC:SessionCombatLog(now,"DAMAGE_SHIELD",false,"A","Alice",0,0,"NPC","Mob",0xa48,0)
+            assert(ARC.trashCombatStartedAt)
+            if i<3 then now=now+5 end
+        end
+        ARC:TickTrashInactivity()
+        assert(ARC.activeSession.members["Alice-Realm"].trashInactiveSeconds==15)
+        now=now+4; ignored()
+        now=now+2; ARC:TickTrashInactivity()
+        assert(not ARC.trashCombatStartedAt and ARC.activeSession.trashCombatSeconds==15)
+        ARC:EndRaidSession()
+    end)
+    units.party1=nil; ARC_DB.sessions={}
+end)
+
+test("trash death and disconnect settle the last partial tick exactly once", function()
+    menuStart(); units.party1=alice
+    withGlobals({IsInGroup=function() return true end, GetNumGroupMembers=function() return 2 end}, function()
+        assert(ARC:StartRaidSession())
+        local member=ARC.activeSession.members["Alice-Realm"]
+        local function hit() ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"SELF","Me",0,0,"NPC","Trash") end
+        ARC:SessionCombatLog(now,"SWING_DAMAGE",false,"A","Alice",0,0,"NPC","Trash")
+        now=now+4; hit(); now=now+4; hit()
+        alice.dead=true
+        ARC:SessionCombatLog(now,"UNIT_DIED",false,nil,nil,0,0,"A","Alice")
+        ARC:TickTrashInactivity()
+        assert(member.trashInactiveSeconds==8 and member.trashEligibleSeconds==8)
+        now=now+2; hit(); alice.dead=false; ARC:UpdateSessionRoster()
+        for i=1,7 do now=now+5; hit(); ARC:TickTrashInactivity() end
+        now=now+2; hit(); alice.online=nil; ARC:UpdateSessionRoster()
+        assert(member.trashInactiveSeconds==15 and member.trashEligibleSeconds==15)
+        now=now+3; hit(); ARC:EndRaidSession()
+        assert(member.trashInactiveSeconds==15 and member.trashEligibleSeconds==15)
+    end)
+    units.party1=nil; alice.online=true; ARC_DB.sessions={}
+end)
+
+test("25-player trash activity survives a roster swap without scanning names per hit", function()
+    menuStart()
+    local lookups, originalName = 0, UnitFullName
+    for i=1,25 do units["raid"..i]={guid="GUID-"..i, name="Test"..i, online=true, visible=true} end
+    withGlobals({IsInRaid=function() return true end, IsInGroup=function() return true end,
+        GetNumGroupMembers=function() return 25 end,
+        UnitFullName=function(unit) lookups=lookups+1; return originalName(unit) end},function()
+        assert(ARC:StartRaidSession())
+        local function hit(i)
+            ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"GUID-"..i,"Test"..i,0,0,"NPC","Trash")
+        end
+        hit(1)
+        lookups=0
+        for i=1,1000 do hit((i-1)%24+1) end
+        assert(lookups==0, "Combat events with GUIDs should not rescan roster names")
+        units.raid1,units.raid25=units.raid25,units.raid1
+        now=now+4; hit(1)
+        assert(ARC.sessionMemberState["Test1-Realm"].unit=="raid25")
+        for i=1,3 do now=now+4; hit(1) end
+        ARC:EndTrashCombat()
+        local members=ARC.activeSession.members
+        assert(members["Test1-Realm"].trashInactiveSeconds==0)
+        assert(members["Test25-Realm"].trashInactiveSeconds==16)
+        ARC:EndRaidSession()
+    end)
+    for i=1,25 do units["raid"..i]=nil end
+    ARC_DB.sessions={}
 end)
 
 test("scrolling localized options validate trash limits atomically and preserve active policy", function()
@@ -2841,7 +3049,7 @@ test("schema two repairs unsafe presentation settings without losing history", f
         scale=0/0, windowOpacity=0/0, minimap={hide="false",angle=math.huge},
         manualMode="false", trashSettings={joinGrace="22",activeGap=-5,reviveGrace="bad"}}
     ARC.Internal.ARC_InitDB()
-    assert(ARC_DB.schemaVersion == 2 and ARC_DB.sessions == history and ARC_DB.custom == "keep")
+    assert(ARC_DB.schemaVersion == 3 and ARC_DB.sessions == history and ARC_DB.custom == "keep")
     assert(ARC_DB.point[1] == "CENTER" and ARC_DB.scale == 1 and ARC_DB.windowOpacity == 0.7)
     assert(not ARC_DB.manualMode and not ARC_DB.minimap.hide and ARC_DB.minimap.angle == 200)
     assert(ARC_DB.trashSettings.joinGrace == 22 and ARC_DB.trashSettings.activeGap == 1 and ARC_DB.trashSettings.reviveGrace == 30)
@@ -2870,8 +3078,10 @@ test("same-named pets neither credit player activity nor count as player deaths"
         -- A pet-only pull proves combat, but must not prove owner activity.
         ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"PET-ALICE","Alice",0,0,"NPC-PET-TEST","Trash")
         assert(ARC.trashCombatStartedAt)
-        now=now+16
-        ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"PET-ALICE","Alice",0,0,"NPC-PET-TEST","Trash")
+        for _ = 1, 4 do
+            now = now + 4
+            ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"PET-ALICE","Alice",0,0,"NPC-PET-TEST","Trash")
+        end
         ARC:TickTrashInactivity()
         assert(member.trashInactiveSeconds == 16 and not ARC.sessionParticipated["Alice-Realm"])
         ARC:SessionCombatLog(now,"UNIT_DIED",false,nil,nil,0,0,"PET-ALICE","Alice")
@@ -2889,18 +3099,23 @@ test("rejoining and reconnecting never turn absent time into trash inactivity", 
         assert(ARC:StartRaidSession())
         local member=ARC.activeSession.members["Alice-Realm"]
         local function hit() ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"SELF","Me",0,0,"NPC-OFFLINE","Trash") end
-        hit(); now=now+14; hit(); ARC:TickTrashInactivity()
+        local function advance(seconds)
+            while seconds > 5 do now=now+5; hit(); seconds=seconds-5 end
+            now=now+seconds; hit(); ARC:TickTrashInactivity()
+        end
+        hit(); advance(4)
         alice.online=false; ARC:UpdateSessionRoster()
-        now=now+20; hit(); ARC:TickTrashInactivity()
+        advance(20)
         alice.online=true; ARC:UpdateSessionRoster()
-        now=now+14; hit(); ARC:TickTrashInactivity()
+        advance(4)
         assert(member.trashInactiveSeconds == 0)
-        now=now+1; hit(); ARC:TickTrashInactivity(); assert(member.trashInactiveSeconds == 15)
+        advance(1); assert(member.trashInactiveSeconds == 5)
         units.party1=nil; ARC:UpdateSessionRoster()
-        now=now+20; hit(); ARC:TickTrashInactivity()
+        advance(20)
         units.party1=alice; ARC:UpdateSessionRoster()
-        now=now+14; hit(); ARC:TickTrashInactivity(); assert(member.trashInactiveSeconds == 15)
-        now=now+1; hit(); ARC:TickTrashInactivity(); assert(member.trashInactiveSeconds == 30)
+        advance(4); assert(member.trashInactiveSeconds == 5)
+        advance(1); assert(member.trashInactiveSeconds == 10)
+        assert(member.trashEligibleSeconds == 14)
         ARC:EndRaidSession()
     end)
     units.party1=nil; alice.online=true; ARC_DB.sessions={}
@@ -2977,6 +3192,1344 @@ test("multiline banner and summary reserve space above roster columns", function
     f.summary.GetStringHeight=summaryHeight
     ARC:Render(); ARC:Hide()
 end)
+
+test("full packs split into direct, passive-only and missed in table, tooltip and export", function()
+    menuStart(); units.party1=alice
+    withGlobals({IsInGroup=function() return true end, GetNumGroupMembers=function() return 2 end},function()
+        assert(ARC:StartRaidSession())
+        local session=ARC.activeSession
+        local member=session.members["Alice-Realm"]
+        local function event(kind, guid, id)
+            ARC:SessionCombatLog(now,kind,false,guid,guid,0,0,"NPC","Trash",0,0,id)
+        end
+        local function pack(kind, alsoDirect)
+            event("SPELL_DAMAGE","SELF")
+            for i=1,3 do
+                now=now+5; event("SPELL_DAMAGE","SELF")
+                if kind then event(kind,"A",kind=="RANGE_DAMAGE" and 75 or 123) end
+                if alsoDirect then event("SPELL_INTERRUPT","A") end
+            end
+            ARC:EndTrashCombat(); ARC:EndTrashCombat()
+        end
+        pack(nil); pack("SWING_DAMAGE"); pack("SPELL_PERIODIC_DAMAGE")
+        pack("SPELL_PERIODIC_HEAL"); pack("RANGE_DAMAGE"); pack("SWING_DAMAGE",true)
+        pack("SPELL_CAST_SUCCESS"); pack("SPELL_HEAL")
+        assert(member.trashPacks==8 and member.trashDirect==3 and member.trashPassive==4 and member.trashMissed==1)
+        assert(ARC:EndRaidSession())
+        local report=ARC:GetSessionReportText(session)
+        assert(report:find("Missed packs: 1/8 | Direct: 3 | Passive only: 4",1,true))
+        assert(report:find("Eligible trash time: 2m 00s | Longest trash idle: 15s",1,true))
+        ARC:ShowSessionReport()
+        local frame=ARC.sessionFrame
+        frame.tabs.players.scripts.OnClick()
+        frame.playersHeader.buttons[5].scripts.OnClick()
+        local row=frame.playerRows[1]
+        assert(row.member==member and row.cells[5]:GetText()=="1/8")
+        assert(row.cells[5].textColor[3]==0.25)
+        member.trashPacks=2; ARC:RefreshSessionReport()
+        assert(row.cells[5]:GetText()=="1/2" and row.cells[5].textColor[3]==1)
+        member.trashPacks=8; ARC:RefreshSessionReport()
+        row.idleHover.scripts.OnEnter(row.idleHover)
+        assert(table.concat(GameTooltip.tooltipLines," "):find("Direct: 3 | Passive only: 4",1,true))
+        for _,language in ipairs({"skSK","csCZ","enGB"}) do
+            assert(ARC:SetLanguage(language))
+            assert(ARC:GetSessionReportText(session):find(ARC:Text("Missed packs: %d/%d",1,8),1,true))
+        end
+        member.trashPacks=nil
+        ARC:RefreshSessionReport()
+        assert(row.cells[5]:GetText()=="-" or frame.playerRows[2].cells[5]:GetText()=="-")
+        frame:Hide()
+    end)
+    units.party1=nil; ARC_DB.sessions={}
+end)
+
+test("missed packs exclude partial attendance, short fights, deaths and recovery", function()
+    menuStart(); units.party1=alice
+    withGlobals({IsInGroup=function() return true end, GetNumGroupMembers=function() return 2 end},function()
+        assert(ARC:StartRaidSession())
+        local m=ARC.activeSession.members["Alice-Realm"]
+        local function hit() ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"SELF","Me",0,0,"NPC","Trash") end
+        local function fight(n)
+            for i=1,n do now=now+5; hit(); ARC:TickTrashInactivity() end
+            ARC:EndTrashCombat()
+        end
+        hit(); now=now+4; hit(); ARC:EndTrashCombat()
+        hit(); alice.online=false; ARC:UpdateSessionRoster()
+        alice.online=true; ARC:UpdateSessionRoster(); fight(4)
+        units.party1=nil; ARC:UpdateSessionRoster(); hit()
+        units.party1=alice; ARC:UpdateSessionRoster(); fight(4)
+        hit(); alice.dead=true; ARC:SessionCombatLog(now,"UNIT_DIED",false,nil,nil,0,0,"A","Alice")
+        fight(3)
+        alice.dead=false; ARC:UpdateSessionRoster(); hit(); fight(10)
+        assert(not m.trashPacks and not m.trashMissed)
+        hit(); fight(3); assert(m.trashPacks==1 and m.trashMissed==1)
+        hit()
+        for i=1,4 do now=now+5; hit() end
+        ARC:EndRaidSession()
+        assert(m.trashPacks==1, "Stopping a session mid-fight cannot create a missed pack")
+    end)
+    units.party1=nil; ARC_DB.sessions={}
+end)
+
+test("two ARC views reconcile delayed witness activity without relaying or reviving expired packs", function()
+    menuStart()
+    local sent, original, start = {}, units.player, now
+    units.raid1,units.raid2,units.raid3=original,alice,bob
+    withGlobals({IsInRaid=function() return true end,IsInGroup=function() return true end,
+        GetNumGroupMembers=function() return 3 end, SendAddonMessage=function(prefix,msg,channel)
+            assert(prefix=="ARCT1" and channel=="RAID" and #msg<=255)
+            sent[#sent+1]=msg
+        end},function()
+        local function hit(id)
+            ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,id,id,0,0,"NPC","Trash")
+        end
+        local function receive(msg,sender,channel)
+            ARCEventFrame.scripts.OnEvent(ARCEventFrame,"CHAT_MSG_ADDON","ARCT1",msg,channel or "RAID",sender or "Bob-Realm")
+        end
+        -- Bob can see Alice's action at 14s. The other recorder cannot.
+        units.player=bob
+        assert(ARC:StartRaidSession())
+        ARC.activeSession.trashSettings.joinGrace=15 -- supported user preference
+        hit("SELF")
+        for i=1,3 do now=start+i*4; hit("SELF") end
+        now=start+14; hit("A")
+        now=start+16; hit("SELF"); ARC:TickTrashInactivity()
+        assert(#sent==1)
+        local packet=sent[1]
+        ARC:EndRaidSession()
+        units.player=original; units.raid1,units.raid3=bob,original
+        now=start; assert(ARC:StartRaidSession())
+        ARC.activeSession.trashSettings.joinGrace=15
+        hit("SELF")
+        for i=1,4 do now=start+i*4; hit("SELF") end
+        ARC:TickTrashInactivity()
+        local m=ARC.activeSession.members["Alice-Realm"]
+        assert(m.trashInactiveSeconds==16)
+        receive(packet,"Stranger"); receive(packet,"Bob","GUILD"); receive(packet,"Me")
+        receive((packet:gsub("NPC","OTHER"))); receive(packet:sub(1,-2).."x")
+        receive(packet:sub(1,-3).."99"); receive(packet..string.rep("0",256))
+        receive((packet:gsub("^%d+",tostring(time()-6))))
+        receive((packet:gsub("NPC%^%d+","NPC^999999")))
+        assert(m.trashInactiveSeconds==16 and not ARC.sessionParticipated["Alice-Realm"])
+        receive(packet)
+        assert(m.trashInactiveSeconds==0 and m.trashLongestInactiveSeconds==0 and m.trashEligibleSeconds==16)
+        now=start+18; receive(packet,"Bob"); ARC:TickTrashInactivity()
+        assert(ARC.sessionActivity["Alice-Realm"]==start+14 and #sent==2)
+        assert(ARC.trashLastEvidence==start+16)
+        now=start+21; hit("SELF"); ARC:TickTrashInactivity()
+        assert(m.trashInactiveSeconds==7 and m.trashEligibleSeconds==21)
+        now=start+27; receive((packet:gsub("^%d+",tostring(time())))); ARC:TickTrashInactivity()
+        assert(not ARC.trashCombatStartedAt and m.trashDirect==1 and m.trashPacks==1)
+        receive(packet); assert(not ARC.trashCombatStartedAt)
+        ARC:EndRaidSession()
+    end)
+    units.raid1,units.raid2,units.raid3=nil,nil,nil; ARC_DB.sessions={}
+end)
+
+test("full roster sends at most one bounded snapshot every two seconds and skips unchanged samples", function()
+    menuStart()
+    local sent={}
+    for i=1,40 do
+        units["raid"..i]={guid=string.format("0x%016x",i),name="Member"..i,online=true,visible=true}
+    end
+    withGlobals({IsInRaid=function() return true end,IsInGroup=function() return true end,
+        GetNumGroupMembers=function() return 40 end, SendAddonMessage=function(prefix,msg,channel)
+            assert(prefix=="ARCT1" and channel=="RAID" and #msg<=255)
+            sent[#sent+1]=msg
+        end},function()
+        assert(ARC:StartRaidSession())
+        local function burst()
+            for i=1,40 do
+                local u=units["raid"..i]
+                ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,u.guid,u.name,0,0,"0xF123456789012345","Mob")
+            end
+        end
+        burst(); now=now+1; burst(); ARC:TickTrashInactivity(); assert(#sent==0)
+        now=now+1; burst(); ARC:TickTrashInactivity(); ARC:TickTrashInactivity()
+        assert(#sent==1 and sent[1]:sub(-160)==string.rep("00--",40))
+        now=now+2; ARC:TickTrashInactivity(); assert(#sent==1)
+        now=now+1; burst(); ARC:TickTrashInactivity(); assert(#sent==1)
+        now=now+1; ARC:TickTrashInactivity(); assert(#sent==2)
+        ARC:EndRaidSession()
+    end)
+    for i=1,40 do units["raid"..i]=nil end
+    ARC_DB.sessions={}
+end)
+
+test("random pack timing matches an independent gap calculation", function()
+    menuStart(); units.party1=alice
+    withGlobals({IsInGroup=function() return true end, GetNumGroupMembers=function() return 2 end},function()
+        assert(ARC:StartRaidSession())
+        local m=ARC.activeSession.members["Alice-Realm"]
+        local expected,total,longest,seed=0,0,0,54321
+        local function roll(n)
+            seed=(seed*16807.0)%2147483647
+            return math.floor(seed/2147483647*n)+1
+        end
+        for n=1,1000 do
+            local span,start=roll(180),now
+            local last,nextHit,limit=0,0,5
+            local function gap(t)
+                local d=t-last
+                if d>=limit then expected=expected+d; longest=math.max(longest,d) end
+                last,limit=t,7
+            end
+            for t=0,span do
+                now=start+t
+                if t==nextHit or t==span then
+                    ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"SELF","Me",0,0,"NPC","Trash")
+                    nextHit=t+roll(5)
+                end
+                if roll(9)==1 then ARC:SessionCombatLog(now,"SPELL_HEAL",false,"A","Alice",0,0,"SELF","Me"); gap(t) end
+                if roll(4)==1 then ARC:TickTrashInactivity() end
+            end
+            gap(span); if span>=5 then total=total+span end
+            now=now+7; ARC:TickTrashInactivity()
+            assert(math.abs(m.trashInactiveSeconds-expected)<0.001,"idle mismatch at pack "..n)
+            assert(math.abs(m.trashEligibleSeconds-total)<0.001)
+            assert(math.abs(m.trashLongestInactiveSeconds-longest)<0.001)
+        end
+        ARC:EndRaidSession()
+    end)
+    units.party1=nil; ARC_DB.sessions={}
+end)
+
+test("schema 3 migrates only the old join default once and preserves saved policies", function()
+    local saved = ARC_DB
+    local active = { trashSettings={joinGrace=15,activeGap=7,reviveGrace=30} }
+    ARC_DB = { schemaVersion=2, trashSettings={joinGrace="15",activeGap=9,reviveGrace=45}, activeSession=active }
+    ARC.Internal.ARC_InitDB()
+    assert(ARC_DB.schemaVersion==3 and ARC_DB.trashSettings.joinGrace==5)
+    assert(ARC_DB.trashSettings.activeGap==9 and ARC_DB.trashSettings.reviveGrace==45)
+    assert(active.trashSettings.joinGrace==15)
+    ARC_DB.trashSettings.joinGrace=15
+    ARC.Internal.ARC_InitDB()
+    assert(ARC_DB.trashSettings.joinGrace==15, "A new preference for 15 must survive reload")
+    ARC_DB={schemaVersion=2,trashSettings={joinGrace=8}}
+    ARC.Internal.ARC_InitDB()
+    assert(ARC_DB.trashSettings.joinGrace==8)
+    ARC_DB={}
+    ARC.Internal.ARC_InitDB()
+    assert(ARC_DB.trashSettings.joinGrace==5 and ARC_DB.trashSettings.activeGap==7 and ARC_DB.trashSettings.reviveGrace==30)
+    ARC_DB=saved
+end)
+
+test("five seconds qualifies a whole pack and shorter fights add no personal time", function()
+    menuStart(); units.party1=alice
+    withGlobals({ IsInGroup=function() return true end, GetNumGroupMembers=function() return 2 end },function()
+        assert(ARC:StartRaidSession())
+        local s=ARC.activeSession
+        local m, leader=s.members["Alice-Realm"],s.members["Me-Realm"]
+        local function hit() ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"SELF","Me",0,0,"NPC","Trash") end
+        local function close()
+            ARC:SessionCombatLog(now,"UNIT_DIED",false,nil,nil,0,0,"NPC","Trash")
+            now=now+1.1; ARC:TickTrashInactivity()
+        end
+        hit(); now=now+4.999; hit(); ARC:TickTrashInactivity()
+        assert(m.trashEligibleSeconds==0 and leader.trashEligibleSeconds==0)
+        close()
+        assert(not m.trashPacks and m.trashInactiveSeconds==0 and leader.trashEligibleSeconds==0)
+        hit(); now=now+5; hit(); ARC:TickTrashInactivity()
+        assert(m.trashEligibleSeconds==5 and m.trashInactiveSeconds==5)
+        close()
+        assert(m.trashPacks==1 and m.trashMissed==1 and m.trashLongestInactiveSeconds==5)
+        assert(leader.trashPacks==1 and leader.trashDirect==1 and leader.trashInactiveSeconds==0)
+        hit(); now=now+4; hit(); now=now+7; ARC:TickTrashInactivity()
+        assert(not ARC.trashCombatStartedAt and m.trashEligibleSeconds==5 and m.trashInactiveSeconds==5)
+        assert(m.trashPacks==1 and m.trashLongestInactiveSeconds==5)
+        -- A custom short active gap must not penalize the player who hit a short pack.
+        s.trashSettings.activeGap=1
+        hit(); now=now+3; hit(); close()
+        assert(leader.trashInactiveSeconds==0 and leader.trashEligibleSeconds==5)
+        assert(m.trashInactiveSeconds==5 and m.trashEligibleSeconds==5)
+        assert(s.trashCombats==4, "Total hostile contact is separate from inactivity eligibility")
+        ARC:EndRaidSession()
+    end)
+    units.party1=nil; ARC_DB.sessions={}
+end)
+
+test("a death inside the join grace retains only the living interval on a qualifying pack",function()
+    menuStart(); units.party1=alice
+    withGlobals({IsInGroup=function()return true end, GetNumGroupMembers=function()return 2 end},function()
+        assert(ARC:StartRaidSession())
+        local m=ARC.activeSession.members["Alice-Realm"]
+        local function hit(id) ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,id,id,0,0,"NPC","Trash") end
+        hit("SELF"); now=now+3; hit("SELF"); alice.dead=true
+        ARC:SessionCombatLog(now,"UNIT_DIED",false,nil,nil,0,0,"A","Alice")
+        assert(m.trashEligibleSeconds==0)
+        now=now+2; hit("SELF"); ARC:EndTrashCombat()
+        assert(m.trashEligibleSeconds==3 and m.trashInactiveSeconds==0 and not m.trashPacks)
+        ARC:EndRaidSession()
+    end)
+    alice.dead=false; units.party1=nil; ARC_DB.sessions={}
+end)
+
+test("self casts and same-name pets without GUID cannot hide a missed pack", function()
+    menuStart(); units.party1=alice
+    withGlobals({IsInGroup=function()return true end, GetNumGroupMembers=function()return 2 end},function()
+        ARC:StartRaidSession()
+        local m=ARC.activeSession.members["Alice-Realm"]
+        local function hit() ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"SELF","Me",0,0,"NPC","Trash") end
+        hit()
+        ARC:SessionCombatLog(now,"SPELL_CAST_SUCCESS",false,"A","Alice",0,0,"A","Alice",0,0,123,"Buff")
+        ARC:SessionCombatLog(now,"SPELL_CAST_SUCCESS",false,nil,"Alice",0,0,"A","Alice",0,0,123,"Buff")
+        ARC:SessionCombatLog(now,"SPELL_CAST_START",false,"A","Alice",0,0,nil,nil)
+        ARC:SessionCombatLog(now,"SWING_DAMAGE",false,nil,"Alice",0x1112,0,"NPC","Trash")
+        ARC:SessionCombatLog(now,"UNIT_DIED",false,nil,nil,0,0,nil,"Alice",0x811)
+        now=now+5; hit(); ARC:EndTrashCombat()
+        assert(m.deaths==0 and m.trashMissed==1 and m.trashInactiveSeconds==5)
+        hit(); ARC:SessionCombatLog(now,"SPELL_CAST_SUCCESS",false,"A","Alice",0,0,"SELF","Me",0x514)
+        now=now+5; hit(); ARC:EndTrashCombat()
+        assert(m.trashDirect==1 and m.trashInactiveSeconds==5)
+        ARC:EndRaidSession()
+    end)
+    units.party1=nil; ARC_DB.sessions={}
+end)
+
+test("a delayed peer gets boundary tolerance while local gaps stay exact",function()
+    menuStart(); units.party1=alice; units.party2=bob
+    withGlobals({IsInGroup=function()return true end, GetNumGroupMembers=function()return 3 end,
+        SendAddonMessage=function() end},function()
+        assert(ARC:StartRaidSession())
+        local m=ARC.activeSession.members["Alice-Realm"]
+        local function hit(id) ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,id,id,0,0,"NPC","Trash") end
+        local function run(gap,peer)
+            hit("A"); now=now+4; hit("SELF"); ARC:TickTrashInactivity()
+            now=now+gap-4; hit("SELF")
+            if peer then
+                local msg=table.concat({time(),"NPC",ARC.trashRoster.hash,"00----------"},"^")
+                ARC:HandleTrashComm("Bob-Realm",msg,"PARTY")
+                ARC:HandleTrashComm("Bob-Realm",msg,"PARTY")
+            else hit("A") end
+            now=now+2; hit("SELF"); ARC:EndTrashCombat()
+        end
+        run(7.25,true)
+        assert(m.trashInactiveSeconds==0 and ARC.activeSession.sharedActivity)
+        run(8,true); assert(m.trashInactiveSeconds==8)
+        run(7,false); assert(m.trashInactiveSeconds==15 and m.trashLongestInactiveSeconds==8)
+        ARC:EndRaidSession()
+    end)
+    units.party1, units.party2=nil,nil; ARC_DB.sessions={}
+end)
+
+test("ending a session while reading history preserves selection and cancels outdated confirmations", function()
+    menuStart()
+    local inside, popup=true
+    withGlobals({ IsInGroup=function() return true end, IsInInstance=function() return inside,inside and "raid" or "none" end,
+        GetInstanceInfo=function() return "Today",inside and "raid" or "none",5,nil,nil,nil,nil,123 end,
+        StaticPopupDialogs={},StaticPopup_Show=function(_,label,_,target) popup=target end },function()
+        local older={version=3,instance="Yesterday",startedAt=time()-1000,endedAt=time()-500,members={},pulls={},loot={}}
+        ARC_DB.sessions={older}
+        ARC_DB.autoSessions,ARC_DB.autoSessionSuppressedKey=true,nil
+        ARC:UpdateAutoSession(); local today=assert(ARC.activeSession)
+        local f=ARC.sessionFrame
+        f.historyOffset=0; f.activeTab="players"
+        ARC:ShowSessionReport(); f.previous.scripts.OnClick()
+        assert(f.selectedSession==older)
+        inside=false; ARC:UpdateAutoSession(); now=now+31; ARC:UpdateAutoSession()
+        assert(not ARC.activeSession and f.selectedSession==older and f.summary:GetText():find("Yesterday",1,true))
+        f.delete.scripts.OnClick()
+        assert(popup==older and f.historyOffset==1)
+        f.next.scripts.OnClick()
+        assert(f.selectedSession==today and f.summary:GetText():find("Today",1,true))
+        StaticPopupDialogs.ARC_DELETE_SESSION_REPORT.OnAccept(nil,popup)
+        assert(#ARC_DB.sessions==2 and not ARC.pendingDeleteSession)
+        f.delete.scripts.OnClick(); assert(popup==today)
+        f:Hide(); StaticPopupDialogs.ARC_DELETE_SESSION_REPORT.OnAccept(nil,popup)
+        assert(#ARC_DB.sessions==2)
+    end)
+    ARC_DB.sessions={}
+end)
+
+test("ordinary encounters survive brief API gaps and recover when a confirmed end event is lost", function()
+    menuStart()
+    local running=true
+    withGlobals({IsInGroup=function() return true end,IsEncounterInProgress=function() return running end},function()
+        ARC:StartRaidSession()
+        local s=ARC.activeSession
+        ARC:SessionEncounterStart(715,"Boss",5,10)
+        local first=ARC.currentEncounter
+        now=now+80
+        assert(ARC:GetSessionReportText():find("Boss | IN PROGRESS | 1m 20s",1,true))
+        running=false; ARC:CheckRestoredEncounter(); now=now+5
+        running=nil; ARC:CheckRestoredEncounter(); now=now+9; ARC:CheckRestoredEncounter()
+        assert(ARC.currentEncounter==first)
+        running=false; ARC:CheckRestoredEncounter()
+        now=now+6; ARCSessionEventFrame.scripts.OnUpdate(ARCSessionEventFrame,1)
+        assert(not ARC.currentEncounter and first.interrupted and not first.success and not first.reset)
+        assert(first.duration==94)
+        ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"SELF","Me",0,0,"NPC","Trash")
+        assert(ARC.trashCombatStartedAt)
+        running=true; ARC:SessionEncounterStart(715,"Boss",5,10)
+        now=now+30; ARC:SessionEncounterEnd(715,"Boss",5,10,1)
+        assert(#s.pulls==2 and s.pulls[2].duration==30 and s.pulls[2].success)
+        ARC:EndRaidSession()
+    end)
+    ARC_DB.sessions={}
+end)
+
+test("a short reconnect resumes, stale or different-character reports end at the last observation", function()
+    menuStart()
+    withGlobals({ IsInGroup=function() return true end, IsInInstance=function() return true,"raid" end,
+        GetInstanceInfo=function() return "Raid","raid",5,nil,nil,nil,nil,123 end },function()
+        ARC_DB.autoSessions,ARC_DB.autoSessionSuppressedKey=true,nil
+        ARC:UpdateAutoSession()
+        local s=assert(ARC.activeSession)
+        local last=time()+60
+        now=now+60; s.lastUpdatedAt=last; ARC:UpdateSessionRoster()
+        now=now+90; ARC:InitSessionTracker()
+        assert(ARC.activeSession==s)
+        now=now+5; s.lastUpdatedAt=time(); ARC:UpdateSessionRoster()
+        now=now+7*86400; ARC:InitSessionTracker()
+        assert(not ARC.activeSession and s.endedAt==last+95 and ARC_DB.sessions[1]==s)
+        assert(s.members["Me-Realm"].totalPresent==65)
+        ARC:UpdateAutoSession(); local fresh=assert(ARC.activeSession)
+        assert(fresh~=s and fresh.startedAt==time())
+        fresh.ownerGUID="OtherCharacter"; now=now+5
+        ARC:InitSessionTracker(); assert(not ARC.activeSession and fresh.endedAt==fresh.startedAt)
+    end)
+    ARC_DB.sessions={}
+end)
+
+test("damaged reports cannot prevent startup, overwrite valid history or evade expiry",function()
+    menuStart()
+    local saved=ARC_DB
+    local healthy={startedAt=time()-30,endedAt=tostring(time()-2),members={},pulls={}}
+    ARC_DB={sessions={{endedAt="2026"},{endedAt=time(),members="broken"},healthy},activeSession={version=3,startedAt=time()}}
+    ARC.Internal.ARC_InitDB(); ARC:InitSessionTracker()
+    assert(not ARC.activeSession and not ARC_DB.activeSession)
+    assert(#ARC_DB.sessions==1 and ARC_DB.sessions[1]==healthy and healthy.endedAt==time()-2)
+    assert(#ARC_DB.sessionRecovery==2)
+    ARC:ShowSessionReport(); ARC.sessionFrame:Hide()
+    now=now+15*86400; ARC:InitSessionTracker()
+    assert(#ARC_DB.sessions==0 and #ARC_DB.sessionRecovery==0)
+    ARC_DB=saved
+end)
+
+test("boss and loot rows collapse and only a visible requested export builds text", function()
+    menuStart()
+    withGlobals({IsInGroup=function() return true end},function()
+        ARC:StartRaidSession()
+        ARC:SessionEncounterStart(715,"Boss",5,10)
+        local frame=ARC.sessionFrame
+        frame.activeTab="bosses"; frame.historyOffset=0
+        ARC:ShowSessionReport()
+        local root=frame.bossRows[1]
+        root.scripts.OnClick(root); assert(frame.bossRows[2].cells[3]:GetText()=="IN PROGRESS")
+        now=now+12; ARCSessionEventFrame.scripts.OnUpdate(ARCSessionEventFrame,1)
+        assert(frame.bossRows[2].cells[4]:GetText()=="12s")
+        root.scripts.OnClick(root); assert(not frame.expandedBoss and not frame.bossRows[2]:IsShown())
+        ARC:SessionEncounterEnd(715,"Boss",5,10,1)
+        local original,count=ARC.GetSessionReportText,0
+        ARC.GetSessionReportText=function(...) count=count+1; return original(...) end
+        local function loot()
+            ARC:RecordSessionLoot("Me-Realm","|cffa335ee|Hitem:1012:0:0|h[Test]|h|r",1,nil,ARC.lastLootBoss,"chat")
+        end
+        frame:Hide()
+        for i=1,12 do loot() end
+        assert(count==0)
+        ARC:ShowSessionReport(); frame.tabs.loot.scripts.OnClick()
+        local player=frame.lootRows[1]; player.scripts.OnClick(player)
+        assert(frame.lootRows[2]:IsShown() and frame.expandedLootPlayer=="Me-Realm")
+        player.scripts.OnClick(player); assert(not frame.expandedLootPlayer and not frame.lootRows[2]:IsShown())
+        assert(count==0)
+        frame.tabs.export.scripts.OnClick(); assert(count==1)
+        local copy=frame.text:GetText()
+        loot(); now=now+2; ARCSessionEventFrame.scripts.OnUpdate(ARCSessionEventFrame,1)
+        assert(count==1 and frame.text:GetText()==copy)
+        frame.refresh.scripts.OnClick(); assert(count==2 and frame.text:GetText()~=copy)
+        ARC.GetSessionReportText=original
+        frame:Hide(); frame.activeTab="players"; ARC:EndRaidSession()
+    end)
+    ARC_DB.sessions={}
+end)
+
+test("a missing inspect name is retried by GUID and self snapshots never use remote range", function()
+    menuStart()
+    local available=false
+    local oldName=UnitFullName
+    local function read(unit) if unit~="target" or available then return oldName(unit) end end
+    withGlobals({ UnitFullName=read, UnitName=read },function()
+        ARC:ShowPlayerCheck("target")
+        local f=ARC.playerCheckFrame
+        assert(not f.entry.fullName and contents(f):find("Loading name",1,true))
+        units.target=bob; available=true; ARC:UpdatePlayerCheck(true)
+        assert(not f.entry.fullName)
+        units.target=alice; ARC:UpdatePlayerCheck(true)
+        assert(f.entry.fullName=="Alice-Realm" and contents(f):find("Alice-Realm",1,true))
+        f:Hide()
+    end)
+    withGlobals({CanInspect=function(unit) return unit~="player" end},function()
+        ARC:ShowPlayerCheck("player"); now=now+1; ARC:UpdatePlayerCheck(true)
+        assert(not ARC.playerCheckFrame.message:find("unavailable",1,true))
+        ARC.playerCheckFrame:Hide()
+    end)
+end)
+
+test("spec role validates meta gems independently of the chosen group role",function()
+    menuStart()
+    local class=units.player.class
+    units.player.class="PRIEST"
+    gearOverrides=cleanGear(); gearOverrides[1].gems={95345,76694}
+    withGlobals({GetSpecializationInfo=function() return 257,"Holy",nil,"icon",nil,"HEALER" end,
+        UnitGroupRolesAssigned=function() return "DAMAGER" end},function()
+        ARC:ShowPlayerCheck("player")
+        local e=ARC.playerCheckFrame.entry
+        assert(e.specRole=="HEALER" and e.role=="DAMAGER" and #e.gear.badGems==0)
+        ARC.playerCheckFrame:Hide()
+    end)
+    units.player.class=class; gearOverrides={}
+end)
+
+test("incomplete or string-valued quality cannot silently bypass enchant and buckle checks",function()
+    menuStart()
+    local orig=GetItemInfo
+    local function scan()
+        local x=cleanGear(); x[3].enchant=0; x[6]={gems={}}
+        return policyScan(x)
+    end
+    local numeric=true
+    withGlobals({GetItemInfo=function(link)
+        local n,l,q,lv,r,t,st,max,eq=orig(link)
+        return n,l,numeric and tostring(q) or nil,lv,r,t,st,max,eq
+    end},function()
+        local result=scan()
+        assert(result.auditComplete and #result.missingEnchants==1 and result.missingGems==1)
+        numeric=false
+        result=scan()
+        assert(not result.scanned and not result.auditComplete and result.validationPending)
+    end)
+    withGlobals({GetItemStats=function() return {} end},function()
+        local result=policyScan(cleanGear())
+        assert(not result.auditComplete and result.validationPending)
+    end)
+end)
+
+test("second profession is read across an empty first slot and gear changes invalidate old verdicts",function()
+    menuStart(); now=500 -- this fixture's consumables expire at 3700
+    units.party1=bob; units.party2=alice
+    withGlobals({IsInGroup=function() return true end, GetNumGroupMembers=function() return 3 end,
+        GetProfessions=function() return nil,20 end,
+        GetProfessionInfo=function() return "Enchanting","icon",600,600,0,0,333 end},function()
+        local found,known,code=ARC:ReadSelfProfessions()
+        assert(known and code=="333" and found[333])
+        gearOverrides=cleanGear()
+        ARC:RefreshRoster()
+        local e=ARC.roster["Alice-Realm"]
+        local function msg(ilvl,prof)
+            ARC.Internal.HandleCommMessage("Alice-Realm","1.11.0^Alice-Realm^62^"..ilvl.."^100^100^R1^111111^xx^P1^0^?^?^p^-^?^F1^"..prof)
+        end
+        msg("500","-"); ARC:AnalyzeUnitGear("party2",e)
+        local verified=e.gear
+        msg("500","-"); assert(e.gear==verified and ARC:GetPlayerReadinessState(e)=="good")
+        msg("437","-")
+        assert(e.ilvl==437 and not e.gear and not e.lastGearScan and ARC:GetPlayerReadinessState(e)=="warn")
+        ARC.QueueInspectCandidates(); assert(ARC.inspectQueue[1]=="party2")
+        msg("500","-"); ARC:AnalyzeUnitGear("party2",e); assert(e.gear and not e.gearChanged)
+        msg("500","333,755"); assert(not e.gear and ARC:GetPlayerReadinessState(e)=="warn")
+        ARC:AnalyzeUnitGear("party2",e); assert(ARC:GetPlayerReadinessState(e)=="bad")
+    end)
+    units.party1,units.party2=nil,nil; wipe(ARC.inspectQueue)
+end)
+
+test("setup mismatch overrides a clean raid and nil connection matches offline",function()
+    menuStart(); units.raid1=units.player; units.raid2=alice
+    local saved=ARC_DB.raidSetup
+    withGlobals({IsInRaid=function()return true end,IsInGroup=function()return true end,
+        GetInstanceInfo=function()return "Test", "raid",3 end, GetNumGroupMembers=function()return 2 end},function()
+        ARC_DB.raidSetup={enabled=true,difficulty=5,loot="any"}
+        ARC:Show(); ARC.readyCheckActive=false
+        for _,e in pairs(ARC.roster) do
+            e.gear={scanned=true,issueCount=0,auditComplete=true}
+            e.selfBuffs={checked=1,missing={},unknown={}}
+            e.talents=ARC:DecodeTalents("111111","MAGE",90,"comm")
+            e.food,e.flask,e.auraDataAvailable,e.ready=true,true,true,"ready"
+        end
+        ARC:Render(); local banner=ARC.frame.raidBanner.label:GetText()
+        assert(banner:find("MISMATCH",1,true) and not banner:find("READY TO PULL",1,true))
+        assert(select(2,ARC:GetRaidReadinessVerdict())=="bad")
+        ARC_DB.raidSetup.difficulty=3; assert(select(2,ARC:GetRaidReadinessVerdict())=="good")
+        alice.online=nil; ARC:RefreshRosterStatus(); ARC:Render()
+        assert(ARC.roster["Alice-Realm"].online==false and ARC.frame.rows[1].name:GetText():find("(off)",1,true))
+        alice.online=true; ARC:Hide()
+    end)
+    ARC_DB.raidSetup=saved; units.raid1,units.raid2=nil,nil
+end)
+
+test("SK and CZ render full diagnostics, summary, progress and current aura information", function()
+    menuStart(); units.party1=alice
+    withGlobals({IsInGroup=function()return true end,GetNumGroupMembers=function()return 2 end},function()
+        ARC:Show()
+        alice.visible=false; ARC:RefreshRosterStatus()
+        for _,lang in ipairs({"skSK","csCZ"}) do
+            ARC:SetLanguage(lang)
+            assert(ARC.frame.summary:GetText():find(lang=="skSK" and "Pripravení" or "Připraveni",1,true))
+            assert(ARC.frame.hint:GetText():find("nedostupné",1,true))
+            local hs=ARC:LocalizeDiagnostic("Healthstone: 3 remaining use(s), reported by ARC; cooldown not checked")
+            assert(hs:find("3",1,true) and not hs:find("remaining",1,true))
+            local armor=ARC:LocalizeDiagnostic("Wrong armor type (leather; expected cloth)")
+            assert(not armor:find("expected",1,true) and armor:find("kožen",1,true))
+            assert(ARC:Text("IN PROGRESS")~="IN PROGRESS")
+        end
+        ARC:SetLanguage("enGB"); local row=ARC.frame.rows[1]
+        row.scripts.OnEnter(row)
+        local tooltip=table.concat(GameTooltip.tooltipLines or {}, " ")
+        assert(not tooltip:find("Well Fed",1,true) and not tooltip:find("Flask of the Warm Sun",1,true))
+        row.scripts.OnLeave(row); alice.visible=true; ARC:Hide()
+    end)
+    units.party1=nil
+end)
+
+test("25-player aura bursts draw once, update peer rows and drop hidden background inspects", function()
+    menuStart(); ARC:Hide()
+    for i=1,25 do units["raid"..i]={name="Test"..i,guid="GUID-"..i,online=true,visible=true} end
+    units.raid1=units.player
+    local renders,classes,hs,auras=0,0,0,0
+    local originalRender,originalStone,originalClass,originalAura=ARC.Render,ARC.GetHealthstoneStatus,UnitClass,UnitBuff
+    ARC.Render=function(...) renders=renders+1; return originalRender(...) end
+    ARC.GetHealthstoneStatus=function(...) hs=hs+1; return originalStone(...) end
+    withGlobals({ IsInRaid=function()return true end,IsInGroup=function()return true end,
+        GetNumGroupMembers=function()return 25 end,
+        UnitClass=function(...)classes=classes+1; return originalClass(...) end,
+        UnitBuff=function(...)auras=auras+1; return originalAura(...) end },function()
+        ARC:Show()
+        for _,e in pairs(ARC.roster) do
+            e.gear={scanned=true,issueCount=0,auditComplete=true}
+            e.selfBuffs={checked=1,missing={},unknown={}}
+            e.talents=ARC:DecodeTalents("111111","MAGE",90,"comm")
+            e.food,e.flask,e.auraDataAvailable,e.ready=true,true,true,"ready"
+        end
+        renders,classes,hs,auras=0,0,0,0
+        ARC:Render(); assert(classes<=25 and renders==1 and hs==25)
+        renders,classes,hs,auras=0,0,0,0
+        local frame=ARCEventFrame
+        for i=1,25 do
+            frame.scripts.OnEvent(frame,"UNIT_AURA","raid"..i)
+            frame.scripts.OnEvent(frame,"UNIT_AURA","raid"..i)
+        end
+        assert(renders==0 and auras==0)
+        frame.scripts.OnUpdate(frame,0.016)
+        assert(renders==1 and classes<=60 and hs==25 and auras==100)
+        frame.scripts.OnEvent(frame,"CHAT_MSG_ADDON","ARC1","1.11.0^Test2-Realm^62^510^80^42","RAID","Test2-Realm")
+        frame.scripts.OnUpdate(frame,0.016)
+        local found=false
+        for _,row in ipairs(ARC.frame.rows) do
+            if row.fullName=="Test2-Realm" then found=true; assert(row.dur:GetText()=="42%") end
+        end
+        assert(found and renders==2)
+        local before=notifyCount
+        ARC:Hide(); assert(#ARC.inspectQueue==0)
+        for i=1,20 do now=now+1; frame.scripts.OnUpdate(frame,1) end
+        assert(notifyCount==before)
+        ARC:ShowPlayerCheck("target"); step(); assert(notifyCount==before+1)
+        ARC.playerCheckFrame:Hide()
+    end)
+    ARC.Render,ARC.GetHealthstoneStatus=originalRender,originalStone
+    for i=1,25 do units["raid"..i]=nil end
+end)
+
+test("healthstone snapshots track a warlock leaving and reconnecting",function()
+    menuStart(); units.party1=alice; alice.class="WARLOCK"
+    withGlobals({IsInGroup=function()return true end,GetNumGroupMembers=function()return 2 end},function()
+        local e={unit="player",online=true,hasARC=true,preparation={healthstone="0",checkedAt=now}}
+        assert(ARC:GetHealthstoneStatus(e,ARC:HealthstoneGroup())=="!0")
+        alice.online=false; assert(ARC:GetHealthstoneStatus(e,ARC:HealthstoneGroup())=="-")
+        alice.online=true; assert(ARC:GetHealthstoneStatus(e,ARC:HealthstoneGroup())=="!0")
+        units.party1=nil; assert(ARC:GetHealthstoneStatus(e,ARC:HealthstoneGroup())=="-")
+    end)
+    alice.class=nil
+end)
+
+test("hidden solo trackers do no repeated aura, talent or durability scans",function()
+    menuStart(); ARC:Hide(); ARC.selfDirty=true
+    local count=0
+    local function read() count=count+1 end
+    withGlobals({UnitBuff=read,GetTalentInfo=read,GetInventoryItemDurability=read},function()
+        for i=1,60 do now=now+1; ARCEventFrame.scripts.OnUpdate(ARCEventFrame,1) end
+        assert(count==0)
+    end)
+end)
+
+test("session restore waits for the character GUID before touching saved attendance",function()
+    menuStart()
+    local original=UnitGUID
+    local ready=false
+    withGlobals({ IsInGroup=function() return true end, IsInInstance=function() return true,"raid" end,
+        UnitGUID=function(unit) if unit=="player" and not ready then return nil end return original(unit) end,
+        GetInstanceInfo=function() return "Raid","raid",5,nil,nil,nil,nil,123 end },function()
+        local old={startedAt=time()-100,lastUpdatedAt=time()-20,ownerGUID="Other",automatic=true,
+            members={Other={name="Other",presentSince=time()-100,lastSeen=time()-20}},instanceID=123}
+        ARC_DB.autoSessions,ARC_DB.sessions,ARC_DB.activeSession,ARC_DB.autoSessionSuppressedKey=true,{},old,nil
+        ARC:InitSessionTracker()
+        assert(ARC.resumePending and not ARC.activeSession and not ARC:StartRaidSession())
+        now=now+3; ARC:UpdateAutoSession(); ARC:UpdateSessionRoster()
+        assert(ARC_DB.activeSession==old and old.members.Other.presentSince and not old.members["Me-Realm"])
+        ready=true; ARC:UpdateAutoSession()
+        assert(not ARC.resumePending and ARC.activeSession~=old and ARC.activeSession.ownerGUID=="SELF")
+        assert(ARC_DB.sessions[1]==old and old.endedAt==old.lastUpdatedAt)
+        assert(old.members.Other.totalPresent==80 and not old.members["Me-Realm"])
+        ARC:EndRaidSession("automatic")
+    end)
+    ARC_DB.sessions={}
+end)
+
+test("a missing raid ID does not split a session and a confirmed change does",function()
+    menuStart()
+    local map,name=123,"Raid"
+    withGlobals({ IsInGroup=function() return true end, IsInInstance=function() return true,"raid" end,
+        GetInstanceInfo=function() return name,"raid",5,nil,nil,nil,nil,map end },function()
+        ARC_DB.autoSessions,ARC_DB.sessions,ARC_DB.autoSessionSuppressedKey=true,{},nil
+        ARC:UpdateAutoSession()
+        local old=assert(ARC.activeSession)
+        map,name=nil,nil
+        now=now+1; ARC:InitSessionTracker(); ARC:UpdateAutoSession()
+        assert(ARC.activeSession==old and old.instanceID==123)
+        map,name=0,"Raid"; ARC:UpdateAutoSession()
+        assert(ARC.activeSession==old and old.instance=="Raid")
+        map,name=124,"Another raid"
+        now=now+1; ARC:UpdateAutoSession()
+        assert(ARC.activeSession~=old and ARC.activeSession.instanceID==124 and ARC_DB.sessions[1]==old)
+        ARC:EndRaidSession("automatic")
+    end)
+    ARC_DB.sessions={}
+end)
+
+test("settings show active and future timing independently after edits",function()
+    menuStart()
+    local original=ARC_DB.trashSettings
+    ARC_DB.trashSettings={joinGrace=5,activeGap=7,reviveGrace=30}
+    withGlobals({IsInGroup=function() return true end},function()
+        assert(ARC:StartRaidSession())
+        ARC.optionsPanel.refresh()
+        ARCOptionsTrashjoinGrace:SetText("17")
+        ARCOptionsTrashApply.scripts.OnClick()
+        assert(ARC.optionsPanel.trashMessage:GetText():find("Current session: 5s / 7s / 30s. Next session: 17s / 7s / 30s.",1,true))
+        for _,language in ipairs({"skSK","csCZ"}) do
+            ARC:SetLanguage(language); ARC.optionsPanel.refresh()
+            local message=ARC.optionsPanel.trashMessage:GetText()
+            assert(message:find("5 s / 7 s / 30 s",1,true) and message:find("17 s / 7 s / 30 s",1,true))
+        end
+        ARC:SetLanguage("enGB"); ARC:EndRaidSession()
+        assert(ARC:StartRaidSession() and ARC:GetTrashSettings().joinGrace==17)
+        ARC:EndRaidSession()
+    end)
+    ARC_DB.trashSettings=original; ARC_DB.sessions={}; ARC.optionsPanel.refresh()
+end)
+
+test("late raid inspect cannot restore a verdict invalidated by a new peer report", function()
+    menuStart(); units.party1=alice
+    withGlobals({IsInGroup=function() return true end, GetNumGroupMembers=function() return 2 end},function()
+        gearOverrides=cleanGear()
+        ARC:RefreshRoster()
+        local e=ARC.roster["Alice-Realm"]
+        local function msg(level)
+            ARC.Internal.HandleCommMessage("Alice-Realm","1.11.0^Alice-Realm^62^"..level.."^100^100")
+        end
+        msg("500")
+        ARC.inspectNextAt, e.lastInspectAttempt, e.lastGearScan, e.gear=nil,nil,nil,nil
+        ARC.QueueInspectCandidates(); ARC.TryNextInspect()
+        assert(ARC.inspectRequest and ARC.inspectRequest.startedAt)
+        msg("437"); ARC.OnInspectReady("A")
+        assert(e.gearChanged and not e.gear and e.ilvl==437 and not ARC.inspectRequest)
+        ARC.QueueInspectCandidates(); assert(#ARC.inspectQueue==0)
+        now=now+13; msg("500"); ARC.QueueInspectCandidates(); ARC.TryNextInspect()
+        msg("500"); ARC.OnInspectReady("A")
+        assert(e.gear and e.gear.scanned and not e.gearChanged)
+    end)
+    units.party1=nil; ARC_DB.sessions={}; wipe(ARC.inspectQueue)
+end)
+
+test("two witnesses deduplicate one action and merge independently delayed samples in time order",function()
+    menuStart()
+    units.party1,units.party2,units.party3=alice,bob,{name="Carol",guid="C",online=true,visible=true}
+    withGlobals({IsInGroup=function() return true end, GetNumGroupMembers=function() return 4 end,
+        SendAddonMessage=function() end},function()
+        assert(ARC:StartRaidSession())
+        local start=now
+        local m=ARC.activeSession.members["Alice-Realm"]
+        local function hit(t)
+            now=start+t
+            ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"SELF","Me",0,0,"NPC","Trash")
+            ARC:TickTrashInactivity()
+        end
+        local function receive(sender,age,stamp)
+            local payload=string.format("%02d",age)..string.rep("-",14)
+            local msg=table.concat({stamp or time(),"NPC",ARC.trashRoster.hash,payload},"^")
+            ARC:HandleTrashComm(sender.."-Realm",msg,"PARTY")
+        end
+        hit(0); hit(5)
+        assert(m.trashInactiveSeconds==5)
+        hit(6); receive("Bob",13); receive("Carol",11)
+        local w=ARC.sessionMemberState["Alice-Realm"].window
+        assert(#w.times==1 and math.abs(w.times[1]-start-4.7)<0.001)
+        assert(m.trashInactiveSeconds==0 and m.trashLongestInactiveSeconds==0)
+        hit(8); receive("Bob",0); receive("Carol",15)
+        assert(#w.times==3 and w.times[2]==start+6.5 and w.times[3]==start+8)
+        hit(10); receive("Bob",0,time()-3)
+        assert(ARC.sessionActivity["Alice-Realm"]==start+8)
+        hit(15); ARC:EndTrashCombat()
+        assert(m.trashPacks==1 and m.trashDirect==1 and not m.trashMissed)
+        assert(m.trashInactiveSeconds==7 and m.trashEligibleSeconds==15 and m.trashLongestInactiveSeconds==7)
+        ARC:EndRaidSession()
+    end)
+    units.party1,units.party2,units.party3=nil,nil,nil; ARC_DB.sessions={}
+end)
+
+test("boss death and ghost time survive a wipe without charging offline or recovery twice",function()
+    menuStart(); units.party1=alice
+    local ghost=false
+    withGlobals({ IsInGroup=function() return true end, GetNumGroupMembers=function() return 2 end,
+        UnitIsDeadOrGhost=function(u) return units[u] and (units[u].dead or (u=="party1" and ghost)) end },function()
+        alice.online,alice.dead=true,false
+        assert(ARC:StartRaidSession())
+        local session=ARC.activeSession
+        local m=session.members["Alice-Realm"]
+        local function event(which) ARCSessionEventFrame.scripts.OnEvent(ARCSessionEventFrame,which,"party1") end
+        local function die()
+            alice.dead=true
+            event("UNIT_HEALTH") -- some clients set flags before the combat log
+            ARC:SessionCombatLog(now,"UNIT_DIED",false,nil,nil,0,0,"A","Alice")
+            ARC:SessionCombatLog(now,"UNIT_DIED",false,nil,nil,0,0,"A","Alice")
+        end
+        ARC:SessionEncounterStart(715,"Test Boss",5,10)
+        die()
+        now=now+4; ARC:SessionEncounterEnd(715,"Test Boss",5,10,0)
+        alice.dead,ghost=false,true
+        event("UNIT_FLAGS")
+        now=now+11
+        local row=ARC:GetSessionPlayerRows(session)[1]
+        assert(row.member==m and row.values.dead==15 and row.values.deadBoss==15 and m.deaths==1)
+        alice.online=false; event("UNIT_CONNECTION")
+        now=now+8; alice.online=true; event("UNIT_CONNECTION")
+        now=now+5; ghost=false; event("UNIT_HEALTH")
+        assert(m.bossDeadSeconds==20 and m.offlineSeconds==8 and not m.deadSince)
+        ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"SELF","Me",0,0,"NPC","Trash")
+        die()
+        now=now+2; ARC:SessionCombatLog(now,"UNIT_DIED",false,nil,nil,0,0,"NPC","Trash")
+        now=now+6; ARC:TickTrashInactivity()
+        alice.dead=false; event("UNIT_FLAGS")
+        assert(m.trashDeadSeconds==8 and m.trashInactiveSeconds==0 and m.trashEligibleSeconds==0)
+        die(); now=now+7; alice.dead=false; event("UNIT_FLAGS")
+        assert(m.otherDeadSeconds==7 and m.deaths==3 and m.bossDeaths==1 and m.trashDeaths==1 and m.otherDeaths==1)
+        ARC:EndRaidSession()
+        local report=ARC:GetSessionReportText(session)
+        assert(report:find("Time dead: 35s (boss 20s, trash 8s, other 7s)",1,true))
+        ARC:ShowSessionReport()
+        local f=ARC.sessionFrame
+        f.playerSort="name"; f.playerSortDesc=false; f.tabs.players.scripts.OnClick()
+        local r=f.playerRows[1]
+        assert(r.cells[7]:GetText()=="3  0:35")
+        r.deathHover.scripts.OnEnter(r.deathHover)
+        assert(table.concat(GameTooltip.tooltipLines," "):find("Time dead: 35s",1,true))
+        f:Hide()
+    end)
+    units.party1=nil; ARC_DB.sessions={}
+end)
+
+test("dead time excludes logout gaps and absence, never guesses a death on joining as a ghost",function()
+    menuStart(); units.party1=alice; alice.dead=true
+    withGlobals({IsInGroup=function() return true end, GetNumGroupMembers=function() return 2 end},function()
+        assert(ARC:StartRaidSession())
+        local session=ARC.activeSession
+        local m=session.members["Alice-Realm"]
+        now=now+8; ARCSessionEventFrame.scripts.OnEvent(ARCSessionEventFrame,"PLAYER_LOGOUT")
+        now=now+42; ARC:InitSessionTracker()
+        assert(ARC.activeSession==session and m.otherDeadSeconds==8 and m.deaths==0)
+        now=now+5; units.party1=nil; ARC:UpdateSessionRoster()
+        assert(not m.deadSince and m.otherDeadSeconds==13)
+        now=now+12; units.party1=alice; ARC:UpdateSessionRoster()
+        now=now+3; ARC:EndRaidSession()
+        assert(m.otherDeadSeconds==16 and m.deaths==0 and not m.deadSince)
+        now=now+50
+        assert(ARC:GetSessionPlayerRows(session)[1].values.dead==16)
+    end)
+    alice.dead=false; units.party1=nil; ARC_DB.sessions={}
+end)
+
+test("ready results count one failure per player, handle offline, no answer, swaps and cancelled checks",function()
+    menuStart(); units.party1=alice; units.party2=bob
+    local manual=ARC_DB.manualMode
+    ARC_DB.manualMode=true; ARC:Hide()
+    withGlobals({ IsInGroup=function() return true end, GetNumGroupMembers=function() return 3 end,
+        GetReadyCheckStatus=function() return "waiting" end },function()
+        assert(ARC:StartRaidSession())
+        local s=ARC.activeSession
+        local a,b,me=s.members["Alice-Realm"],s.members["Bob-Realm"],s.members["Me-Realm"]
+        readyEvent("READY_CHECK","Me",30)
+        readyEvent("READY_CHECK_CONFIRM","party1",false)
+        readyEvent("READY_CHECK_CONFIRM","party1",false)
+        readyEvent("READY_CHECK_CONFIRM","party2",true)
+        readyEvent("READY_CHECK_FINISHED")
+        readyEvent("READY_CHECK_FINISHED")
+        assert(a.rcDeclined==1 and a.readyAttempts==1 and b.readyAttempts==1 and not b.rcNoReply and not me.rcNoReply)
+        readyEvent("READY_CHECK","Me-Realm",30)
+        readyEvent("READY_CHECK_FINISHED",true)
+        assert(a.readyAttempts==1 and s.readyCheckCount==1)
+        bob.online=false
+        readyEvent("READY_CHECK","Me",30)
+        readyEvent("READY_CHECK_CONFIRM","party2",false)
+        readyEvent("READY_CHECK_FINISHED")
+        assert(a.rcNoReply==1 and b.rcOffline==1 and not b.rcDeclined)
+        alice.online=false; bob.online=true
+        units.party1,units.party2=bob,alice
+        readyEvent("READY_CHECK","Me",30)
+        readyEvent("READY_CHECK_CONFIRM","party1",true)
+        readyEvent("READY_CHECK_FINISHED")
+        assert(a.rcOffline==1 and a.readyAttempts==3 and s.readyCheckCount==3)
+        alice.online=true
+        readyEvent("READY_CHECK","Me",30)
+        units.party2=nil; ARC:UpdateSessionRoster()
+        units.party2=alice; ARC:UpdateSessionRoster()
+        readyEvent("READY_CHECK_FINISHED")
+        assert(a.readyAttempts==3 and b.readyAttempts==4 and b.rcNoReply==1)
+        assert(ARC:GetSessionReportText(s):find("Failed checks: 3/3 (declined 1, no reply 1, offline 1)",1,true))
+        ARC:ShowSessionReport(); local f=ARC.sessionFrame; f.tabs.players.scripts.OnClick()
+        local r=f.playerRows[1]
+        assert(r.cells[8]:GetText()=="3/3")
+        r.readyHover.scripts.OnEnter(r.readyHover)
+        assert(table.concat(GameTooltip.tooltipLines," "):find("declined 1, no reply 1, offline 1",1,true))
+        f:Hide(); ARC:EndRaidSession()
+    end)
+    ARC_DB.manualMode=manual; units.party1,units.party2=nil,nil; ARC_DB.sessions={}
+end)
+
+local function chatFixture()
+    return { startedAt=time()-600, endedAt=time(), metricsStartedAt=time()-600,
+        instance="Test Raid", pulls={}, loot={}, readyCheckCount=5, members={
+            ["Alice-Realm"]={ name="Alice", deaths=3,bossDeaths=2,trashDeaths=1,otherDeaths=0,firstDeaths=1,
+                bossDeadSeconds=25,trashDeadSeconds=70,offlineSeconds=3661,readyAttempts=5,rcOffline=1,rcDeclined=1,
+                trashEligibleSeconds=100,trashInactiveSeconds=10,trashLongestInactiveSeconds=10,trashPacks=4,trashMissed=1,
+                totalPresent=540,pulls=4 },
+            ["Bob-Realm"]={name="Bob",totalPresent=600,readyAttempts=3}
+        }}
+end
+
+local function largeChatFixture(n)
+    local s=chatFixture()
+    for i=1,n or 34 do
+        local name=string.format("Raider%02d",i)
+        s.members[name.."-Realm"]={name=name,offlineSeconds=i,totalPresent=60,readyAttempts=1}
+    end
+    return s
+end
+
+test("compact chat columns are selective, ordered, bounded and honest about historical data",function()
+    local session=chatFixture()
+    local fields={failed=true,idle=true}
+    local lines=assert(ARC:GetSessionChatLines(session,fields))
+    assert(#lines==1 and lines[1]=="[ARC] Test Raid (2) - TrashAFK RCfails: Alice 0:10 2/5, Bob - 0/3")
+    lines=assert(ARC:GetSessionChatLines(session,{dead=true,deaths=true,split=true,offline=true},"name",true))
+    assert(#lines==1 and lines[1]=="[ARC] Test Raid (2) - Deaths DeadTime Offline (B/T/O): " ..
+        "Bob 0 0:00 0:00, Alice 3(2/1/0) 1:35(0:25/1:10/0:00) 1:01:01")
+    assert(not ARC:GetSessionChatLines(session,{split=true}))
+    assert(not ARC:GetSessionChatLines(nil,fields))
+    local all={failed=true,idle=true,dead=true,offline=true,first=true,deaths=true,split=true,
+        missed=true,idlePct=true,attendance=true,pulls=true,longest=true}
+    for _,lang in ipairs({"skSK","csCZ","enGB"}) do
+        assert(ARC:SetLanguage(lang))
+        lines=assert(ARC:GetSessionChatLines(session,all))
+        assert(lines[1]:find("Deaths DeadTime TrashAFK RCfails Offline Missed Att% Pulls First TrashAFK% Gap (B/T/O)",1,true))
+        for _, line in ipairs(lines) do assert(#line<=255 and not line:find("[%c|]")) end
+        assert(table.concat(lines):find("1/4 90% 4 1 10% 0:10",1,true))
+    end
+    session.metricsStartedAt=nil
+    session.members["Alice-Other"]={name="Alice"}
+    lines=assert(ARC:GetSessionChatLines(session,{dead=true,failed=true}))
+    assert(lines[1]:find("Alice-Other - -, Alice-Realm - 2/5",1,true))
+    for _,bad in ipairs({"Alice\nFake","|cffffffffHi",string.rep("č",130)}) do
+        session.members["Alice-Realm"].name=bad
+        assert(not ARC:GetSessionChatLines(session,fields))
+    end
+end)
+
+test("manual chat sends exactly the preview, honors channel and recipient, never bursts after a stall",function()
+    menuStart()
+    local messages,backups={},{}
+    withGlobals({ IsInGroup=function() return true end, IsInRaid=function() return true end, IsInGuild=function() return true end,
+        SendAddonMessage=function(prefix,data,channel,name)
+            backups[#backups+1]={prefix=prefix,data=data,channel=channel,recipient=name}
+        end,
+        SendChatMessage=function(line,channel,lang,name)
+            messages[#messages+1]={line=line,channel=channel,recipient=name}
+        end },function()
+        local session=largeChatFixture()
+        ARC_DB.sessions={session}
+        ARC:ShowSessionReport(); local f=ARC.sessionFrame
+        f.playerSort,f.playerSortDesc="name",false
+        f.tabs.chat.scripts.OnClick()
+        local p=f.chat
+        assert(p:IsShown() and p.send.disabled and p.channel=="WHISPER" and #messages==0)
+        assert(f.tabs.chat.skinned and p.recipient.skinned and p.send.skinned and p.checks.dead.skinned and ARCSessionChatScrollScrollBar.skinned)
+        local function setField(key,checked)
+            local cb=p.checks[key]; cb:SetChecked(checked); cb.scripts.OnClick(cb)
+        end
+        for key in pairs(p.checks) do setField(key,false) end
+        assert(not p.lines and p.send.disabled)
+        setField("offline",true)
+        assert(ARC_CharDB.chatColumns.offline and not ARC_CharDB.chatColumns.dead)
+        assert(#p.lines>=3 and p.preview:GetText()==table.concat(p.lines,"\n"))
+        assert(p.lines[1]:find("Offline: Alice 1:01:01, Bob 0:00",1,true))
+        p.recipient:SetText("Bad\nname"); p.recipient.scripts.OnTextChanged()
+        p.send.scripts.OnClick()
+        assert(not p.job and #messages==0)
+        p.target.scripts.OnClick(); assert(p.recipient:GetText()=="Alice" and not p.send.disabled)
+        p.recipient:SetText("Žaneta-Realm"); p.recipient.scripts.OnTextChanged()
+        p.recipient.scripts.OnEnterPressed(p.recipient)
+        assert(#messages==0)
+        for _,channel in ipairs({"WHISPER","RAID","PARTY","INSTANCE_CHAT","GUILD","SAY"}) do
+            local before,other=#messages,#backups
+            p.channels[channel].scripts.OnClick()
+            local lines=p.lines
+            assert(#messages==before and not p.job)
+            p.send.scripts.OnClick(); assert(#messages==before+1 and p.job)
+            assert(p.checks.dead.disabled and p.channels.SAY.disabled)
+            p.channels["GUILD"].scripts.OnClick()
+            session.members["Alice-Realm"].offlineSeconds=1234
+            ARC:RefreshSessionReport(nil,true)
+            p.scripts.OnUpdate(p,0.5); assert(#messages==before+1)
+            p.scripts.OnUpdate(p,5); assert(#messages==before+2)
+            for i=3,#lines do p.scripts.OnUpdate(p,1) end
+            assert(#messages==before+#lines and not p.job and not p.scripts.OnUpdate)
+            assert(#backups-other==(channel=="SAY" and 0 or #lines-1))
+            for i=1,#lines do
+                local message=messages[before+i]
+                assert(message.line==lines[i] and message.channel==channel)
+                assert(message.recipient==(channel=="WHISPER" and "Žaneta-Realm" or nil))
+                if i>1 and channel~="SAY" then
+                    local backup=backups[other+i-1]
+                    assert(backup.prefix=="ARCR1" and backup.channel==channel and backup.recipient==message.recipient)
+                    assert(#backup.data<=249 and backup.data==lines[i]:sub(7))
+                end
+            end
+        end
+        f.refresh.scripts.OnClick()
+        assert(p.preview:GetText():find("Alice 20:34",1,true))
+        f:Hide(); ARC_DB.sessions={}
+    end)
+end)
+
+test("chat stops on cancellation, channel loss, API failure, navigation, empty history and close",function()
+    menuStart()
+    local n,grouped,guild=0,false,false
+    withGlobals({
+        IsInGroup=function(category) return not category and grouped end,
+        IsInGuild=function() return guild end,
+        SendChatMessage=function() n=n+1 end },function()
+        ARC_DB.sessions={largeChatFixture(),largeChatFixture()}
+        ARC:ShowSessionReport()
+        local f=ARC.sessionFrame
+        f.historyOffset=0; ARC:RefreshSessionReport(ARC:GetReportSession(0))
+        f.tabs.chat.scripts.OnClick()
+        local p=f.chat
+        grouped=true
+        p.channels.INSTANCE_CHAT.scripts.OnClick()
+        p.send.scripts.OnClick()
+        assert(p.send.disabled and not p.job and n==0)
+        p.channels.GUILD.scripts.OnClick(); p.send.scripts.OnClick()
+        assert(p.send.disabled and n==0)
+        guild=true; p.scripts.OnEvent(p,"PLAYER_GUILD_UPDATE")
+        p.send.scripts.OnClick(); assert(p.job and n==1)
+        guild=false; p.scripts.OnUpdate(p,1); assert(not p.job and n==1)
+        p.channels.PARTY.scripts.OnClick()
+        p.send.scripts.OnClick(); p.send.scripts.OnClick()
+        assert(not p.job and n==2)
+        p.send.scripts.OnClick(); f.previous.scripts.OnClick()
+        assert(n==3 and not p.job and p.session==ARC_DB.sessions[1])
+        p.send.scripts.OnClick(); f.tabs.players.scripts.OnClick()
+        assert(n==4 and not p.job)
+        f.tabs.chat.scripts.OnClick()
+        p.send.scripts.OnClick(); f:Hide(); assert(n==5 and not p.job)
+        ARC:ShowSessionReport(); f.tabs.chat.scripts.OnClick()
+        p.channels.SAY.scripts.OnClick()
+        withGlobals({SendChatMessage=function() error("chat blocked") end},function()
+            p.send.scripts.OnClick()
+            assert(not p.job and p.status:GetText():find("Chat failed",1,true))
+        end)
+        ARC_DB.sessions={}; ARC:RefreshSessionReport()
+        assert(not p.lines and p.send.disabled)
+        p.send.scripts.OnClick(); assert(n==5)
+        f:Hide()
+    end)
+end)
+
+test("session chat handles a 25-member snapshot, saved choices and an in-flight zone change",function()
+    menuStart()
+    local session=chatFixture()
+    session.members={}
+    for i=1,25 do
+        local name=string.format("Raider%02d",i)
+        session.members[name.."-Realm"]={name=name,offlineSeconds=i,totalPresent=60,readyAttempts=1}
+    end
+    ARC_DB.sessions={session}
+    local messages={}
+    withGlobals({ IsInRaid=function()return true end,SendChatMessage=function(line,channel)
+        assert(channel=="RAID"); messages[#messages+1]=line
+    end },function()
+        ARC:ShowSessionReport()
+        local f=ARC.sessionFrame
+        f.playerSort="name"; f.playerSortDesc=false
+        f.tabs.chat.scripts.OnClick()
+        local chat=f.chat
+        chat.channels.RAID.scripts.OnClick()
+        assert(chat.fields.offline and not chat.fields.dead and chat.checks.split.disabled)
+        assert(chat.channels.RAID.indicator:IsShown() and not chat.channels.SAY.indicator:IsShown())
+        assert(#chat.lines==2 and #messages==0)
+        chat.send.scripts.OnClick()
+        chat.scripts.OnUpdate(chat,1)
+        assert(#messages==2 and messages[1]:find(" 1/2] ",1,true) and messages[2]:find(" 2/2] ",1,true))
+        assert(messages[2]:find("Raider25 0:25",1,true) and not chat.job)
+        chat.send.scripts.OnClick()
+        chat.scripts.OnEvent(chat,"PLAYER_ENTERING_WORLD")
+        assert(not chat.job and #messages==3)
+        f:Hide()
+    end)
+    ARC_DB.sessions={}
+end)
+
+test("legacy session metrics stay unknown before upgrade and resume only at the first new observation",function()
+    menuStart(); units.party1=alice
+    withGlobals({ IsInGroup=function() return true end, GetNumGroupMembers=function() return 2 end },function()
+        local start=time()-300
+        local s={startedAt=start, lastUpdatedAt=time()-10, readyCheckCount=5, members={
+            ["Past-Realm"]={name="Past",lastSeen=start,totalPresent=25,deaths=1,trashDeaths=1}
+        }}
+        ARC_DB.activeSession=s; ARC:InitSessionTracker()
+        assert(s.metricsStartedAt==time())
+        assert(ARC:GetSessionReportText(s):find("Death time and failed checks tracked since",1,true))
+        local lines=ARC:GetSessionChatLines(s,{deaths=true,dead=true,failed=true})
+        assert(lines[1]:find("Alice 0 0:00 -",1,true) and lines[1]:find("Past 1 - -",1,true))
+        ARC:EndRaidSession()
+    end)
+    units.party1=nil; ARC_DB.sessions={}
+end)
+
+do
+local function withReportFilters(fn)
+    local registered,forwarded={},{}
+    local function register(event,callback)
+        registered[event]=registered[event] or {}
+        table.insert(registered[event],callback)
+    end
+    local function dispatch(frame,event,msg,sender,...)
+        local filter=assert(registered["CHAT_MSG_"..event])
+        assert(#filter==1)
+        return filter[1](frame,"CHAT_MSG_"..event,msg,sender,...)
+    end
+    withGlobals({
+        ItemRefTooltip={SetHyperlink=function(self,link,...) forwarded[#forwarded+1]={self,link,...}; return "forwarded" end},
+        ChatFrame_AddMessageEventFilter=register
+    },function()
+        ARC.reportLinksReady=nil
+        ARC:InitReportLinks()
+        ARC:InitReportLinks()
+        fn(dispatch,forwarded)
+        if ARC.sharedReportFrame then ARC.sharedReportFrame:Hide() end
+        ARC.reportLinksReady=nil
+    end)
+end
+
+local function reportLink(text)
+    return assert(text:match("|H(arcreport:%d+%-%d+%-%d+)|h"))
+end
+
+test("one ordinary chat message becomes one clickable localized table on all supported routes",function()
+    local lines=assert(ARC:GetSessionChatLines(chatFixture(),{idle=true,failed=true}))
+    assert(#lines==1 and not lines[1]:find("|",1,true))
+    local current=ARC_DB.sessions
+    withReportFilters(function(filter,forwarded)
+        assert(ItemRefTooltip:SetHyperlink("item:987",42)=="forwarded")
+        assert(#forwarded==1 and forwarded[1][1]==ItemRefTooltip and forwarded[1][2]=="item:987" and forwarded[1][3]==42)
+        assert(ARC:SetLanguage("skSK"))
+        for _,event in ipairs({"RAID","RAID_LEADER","PARTY","PARTY_LEADER","GUILD","INSTANCE_CHAT",
+                "INSTANCE_CHAT_LEADER","SAY","WHISPER","WHISPER_INFORM"}) do
+            local skip,msg,author,language,unused,id=filter({},event,lines[1],"Raidlead","Common",nil,123)
+            assert(skip==false and author=="Raidlead" and language=="Common" and unused==nil and id==123)
+            assert(msg:find("Test Raid · Zobraziť report (2)",1,true) and not msg:find("Alice",1,true))
+            assert(not ARC.sharedReportFrame or not ARC.sharedReportFrame:IsShown())
+            ItemRefTooltip:SetHyperlink(reportLink(msg))
+            local f=ARC.sharedReportFrame
+            assert(f:IsShown() and f.arcSkinned and f.prev.skinned and ARCSharedReportScrollScrollBar.skinned)
+            assert(f.report.rowCount==2 and f.report.total==1 and f.report.received==1)
+            assert(f.headers[1].label:GetText()=="Hráč" and f.headers[2].label:GetText()==ARC:Text("Trash idle"))
+            assert(f.headers[3].label:GetText()==ARC:Text("RC fails") and not f.headers[4]:IsShown() and not f.next:IsShown())
+            assert(f.source:GetText()==(event=="WHISPER_INFORM" and "Pre hráča Raidlead" or "Od hráča Raidlead"))
+            assert(f.rows[1].cells[1]:GetText()=="Alice" and f.rows[1].cells[3]:GetText()=="2/5")
+            assert(f.rows[2].cells[2]:GetText()=="-")
+            local sort=f.headers[2]
+            sort.scripts.OnClick(sort); sort.scripts.OnClick(sort)
+            assert(f.rows[2].cells[2]:GetText()=="-")
+            assert(ARC_DB.sessions==current and #forwarded==1)
+            f:Hide()
+        end
+        assert(ARC:SetLanguage("enGB"))
+    end)
+end)
+
+test("parts match the visible sender and channel, tolerate reordering and refresh only the open snapshot",function()
+    withReportFilters(function(filter)
+        local lines=assert(ARC:GetSessionChatLines(largeChatFixture(),{offline=true}))
+        local first,other,missed={},{},{}
+        assert(#lines==3)
+        local function incoming(sender,line,channel)
+            ARCEventFrame.scripts.OnEvent(ARCEventFrame,"CHAT_MSG_ADDON","ARCR1",line:sub(7),channel,sender)
+        end
+        incoming("Alice",lines[2],"RAID")
+        assert(filter(first,"RAID",lines[2],"Alice")==nil)
+        local _,msg=filter(first,"RAID_LEADER",lines[1],"Alice-Realm")
+        local _,again=filter(other,"RAID_LEADER",lines[1],"Alice-Realm")
+        assert(reportLink(again)==reportLink(msg))
+        ItemRefTooltip:SetHyperlink(reportLink(msg))
+        local f=ARC.sharedReportFrame
+        local report=f.report
+        assert(f.status:GetText():find("Incomplete report",1,true) and report.received==1)
+        incoming("Alice-Other",lines[2],"RAID")
+        incoming("Alice",lines[2],"GUILD")
+        incoming("Alice",lines[2].."|Hbad", "RAID")
+        incoming("Alice",lines[2]:gsub("Raider","Bad Name"), "RAID")
+        incoming("Alice",lines[2]:gsub("2/3","2/4"), "RAID")
+        assert(report.received==1)
+        incoming("Alice",lines[3],"RAID")
+        incoming("Alice",lines[3],"RAID")
+        assert(report.received==2 and f.rows[report.rowCount].cells[1]:GetText()=="Raider34")
+        assert(filter(first,"RAID",lines[3],"Alice")==true)
+        assert(filter(other,"RAID",lines[3],"Alice")==true)
+        assert(filter(missed,"RAID",lines[3],"Alice")==nil)
+        assert(filter(first,"RAID",lines[3]:gsub("Raider34","Wrong"),"Alice")==nil)
+        local changed=lines[2]:gsub("Raider","Changed")
+        assert(filter(first,"RAID",changed,"Alice")==nil and report.received==2)
+        assert(filter(first,"RAID",lines[2],"Alice")==true)
+        assert(report.received==3 and report.rowCount==36 and f.status:GetText()=="36/36 players · 3/3 messages")
+        assert(f.rows[3].cells[1]:GetText()=="Raider01" and f.rows[36].cells[1]:GetText()=="Raider34")
+        local sort=f.headers[2]
+        sort.scripts.OnClick(sort)
+        assert(f.rows[1].cells[1]:GetText()=="Alice" and f.rows[2].cells[1]:GetText()=="Raider34")
+        sort.scripts.OnClick(sort)
+        assert(f.rows[1].cells[1]:GetText()=="Bob")
+        local _,new=filter(first,"SAY",lines[1],"Alice")
+        incoming("Alice",lines[2],"SAY")
+        assert(f.report==report)
+        ItemRefTooltip:SetHyperlink(reportLink(new))
+        assert(f.report.received==1 and f.report~=report)
+        for i=2,#lines do assert(filter(first,"SAY",lines[i],"Alice")) end
+        assert(f.report.rowCount==36 and f.report.received==3)
+    end)
+end)
+
+test("UTF-8 reports fit exactly 255 bytes and roll over without splitting player names",function()
+    withReportFilters(function(filter)
+        local s=largeChatFixture(12)
+        s.members["Alice-Realm"].name="Žaneta"
+        local fields={offline=true}
+        local lines=assert(ARC:GetSessionChatLines(s,fields))
+        assert(#lines==1 and #lines[1]<255)
+        s.instance=s.instance..string.rep("x",255-#lines[1])
+        lines=assert(ARC:GetSessionChatLines(s,fields))
+        assert(#lines==1 and #lines[1]==255)
+        local frame={}
+        local _,single=filter(frame,"GUILD",lines[1],"Žaneta")
+        ItemRefTooltip:SetHyperlink(reportLink(single))
+        assert(ARC.sharedReportFrame.report.rowCount==14)
+        s.instance=s.instance.."x"
+        lines=assert(ARC:GetSessionChatLines(s,fields))
+        assert(#lines==2 and #lines[1]<=255 and #lines[2]<=255 and lines[2]:find("Žaneta 1:01:01",1,true))
+        local _,msg=filter(frame,"GUILD",lines[1],"Žaneta")
+        assert(filter(frame,"GUILD",lines[2],"Žaneta"))
+        ItemRefTooltip:SetHyperlink(reportLink(msg))
+        assert(ARC.sharedReportFrame.rows[14].cells[1]:GetText()=="Žaneta")
+    end)
+end)
+
+test("a short report uses only ordinary chat and a failed backup never interrupts the original destination",function()
+    local sent,attempts={},0
+    withGlobals({
+        IsInGuild=function() return true end,
+        SendChatMessage=function(line,route) sent[#sent+1]={line,route} end,
+        SendAddonMessage=function() attempts=attempts+1; error("unsupported addon channel") end,
+    },function()
+        ARC_DB.sessions={chatFixture()}
+        ARC:ShowSessionReport()
+        local f=ARC.sessionFrame
+        f.tabs.chat.scripts.OnClick()
+        local p=f.chat
+        p.channels.GUILD.scripts.OnClick()
+        p.send.scripts.OnClick()
+        assert(#sent==1 and sent[1][1]==p.lines[1] and attempts==0 and not p.job)
+        ARC_DB.sessions={largeChatFixture()}
+        ARC:RefreshSessionReport(ARC_DB.sessions[1])
+        local lines=p.lines
+        p.send.scripts.OnClick()
+        for i=2,#lines do p.scripts.OnUpdate(p,1) end
+        assert(attempts==#lines-1 and #sent==#lines+1 and not p.job)
+        for i,line in ipairs(lines) do assert(sent[i+1][1]==line and sent[i+1][2]=="GUILD") end
+        f:Hide()
+        ARC_DB.sessions={}
+    end)
+end)
+
+test("full shared reports page across columns, keep the player and translate without mutating data",function()
+    withReportFilters(function(filter)
+        local all={}
+        for _,col in ipairs(ARC.Internal.ReportColumns) do all[col[1]]=true end
+        local session=largeChatFixture(38)
+        session.instance="Siege of Orgrimmar"
+        for _,m in pairs(session.members) do
+            if m.name:find("Raider") then m.deaths,m.bossDeaths,m.bossDeadSeconds=1,1,25 end
+        end
+        local lines=assert(ARC:GetSessionChatLines(session,all))
+        assert(#lines>=10)
+        local frame={}
+        local _,msg=filter(frame,"WHISPER",lines[1],"Tester")
+        ItemRefTooltip:SetHyperlink(reportLink(msg))
+        local f=ARC.sharedReportFrame
+        assert(f.page==1 and f.prev.disabled and f.next:IsShown())
+        f.next.scripts.OnClick()
+        f.scroll:SetVerticalScroll(7)
+        for i=2,#lines do
+            assert(#lines[i]<=255 and lines[i]:find(" "..i.."/"..#lines.."] ",1,true))
+            assert(filter(frame,"WHISPER",lines[i],"Tester"))
+        end
+        assert(f.page==2 and f.next.disabled and not f.prev.disabled and f.scroll.scrollOffset==7)
+        assert(f.report.rowCount==40 and f.rows[1].cells[1]:GetText()=="Alice")
+        assert(f.rows[1].cells[2]:GetText()=="90%" and f.rows[1].cells[6]:GetText()=="0:10")
+        assert(not f.headers[7]:IsShown() and f.rows[1].cells[7]:GetText()=="")
+        f.prev.scripts.OnClick()
+        assert(f.rows[1].cells[2]:GetText()=="3\n(2/1/0)" and f.rows[1].cells[3]:GetText()=="1:35\n(0:25/1:10/0:00)")
+        assert(ARC:SetLanguage("csCZ"))
+        assert(f.legend:GetText()=="(boss/trash/jiné)" and f.headers[3].label:GetText()=="Čas po smrti")
+        assert(ARC:SetLanguage("enGB"))
+        assert(f.headers[3].label:GetText()=="Time dead" and f.report.parts[1][1].cells[2]=="3(2/1/0)")
+    end)
+end)
+
+test("unknown and malformed chat stays readable and stale links never open a different report",function()
+    withReportFilters(function(filter)
+        local frame={}
+        for _,text in ipairs({"hello", "[ARC] hello", "[ARC] X (2) - Deaths: Alice 1",
+                "[ARC] X (1) - Bad: Alice 1","[ARC] X (1) - Offline: Alice 0:80",
+                "[ARC] X (1) - RCfails: Alice 5/1","[ARC] X (1) - Offline: |Hbad 0:00",
+                "[ARC #123ABC 2/4] Fake 1","[ARC #123ABC 0/1] X (1) - Deaths: Alice 1",
+                "[ARC] X (1) - Deaths: Eve 1\n","[ARC] "..string.rep("x",250)}) do
+            assert(filter(frame,"GUILD",text,"Test")==nil)
+        end
+        local first
+        for i=1,25 do
+            local _,msg=filter(frame,"GUILD","[ARC] X (1) - Deaths: Eve "..i,"Test")
+            first=first or reportLink(msg)
+        end
+        local warning
+        withGlobals({print=function(msg) warning=msg end},function() ItemRefTooltip:SetHyperlink(first) end)
+        assert(warning:find("expired",1,true) and not ARC.sharedReportFrame:IsShown())
+        local lines=ARC:GetSessionChatLines(largeChatFixture(),{offline=true})
+        local _,text=filter(frame,"PARTY",lines[1],"Old")
+        local prev=now
+        now=now+301
+        assert(filter(frame,"PARTY",lines[2],"Old")==nil)
+        ItemRefTooltip:SetHyperlink(reportLink(text))
+        assert(ARC.sharedReportFrame.report.received==1)
+        now=prev
+    end)
+end)
+end
 
 test("every Slovak and Czech translation preserves format arguments", function()
     local function formats(text)

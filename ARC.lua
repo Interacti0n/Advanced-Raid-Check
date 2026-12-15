@@ -64,6 +64,7 @@ eventFrame:RegisterEvent("CHAT_MSG_ADDON")
 eventFrame:RegisterEvent("INSPECT_READY")
 
 local elapsedAccum, fullRefreshAccum = 0, 0
+local changedAuras, changedRows, pendingRender = {}, {}, false
 
 eventFrame:SetScript("OnEvent", function(self, event, ...)
     if event == "ADDON_LOADED" then
@@ -72,11 +73,13 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
             ARC_InitDB()
             if ARC.InitializeLocalization then ARC:InitializeLocalization() end
             if ARC.InitSessionTracker then ARC:InitSessionTracker() end
-            if RegisterAddonMessagePrefix then
-                RegisterAddonMessagePrefix(ARC.COMM_PREFIX)
-            elseif C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
-                C_ChatInfo.RegisterAddonMessagePrefix(ARC.COMM_PREFIX)
+            local register = RegisterAddonMessagePrefix or (C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix)
+            if register then
+                register(ARC.COMM_PREFIX)
+                if ARC.HandleTrashComm then pcall(register, ARC.TRASH_PREFIX) end
+                if ARC.REPORT_PREFIX then pcall(register, ARC.REPORT_PREFIX) end
             end
+            if ARC.InitReportLinks then ARC:InitReportLinks() end
             -- Build these directly so Lua errors reach the normal WoW error
             -- handler instead of silently removing the affected UI.
             ARC:CreateMinimapButton()
@@ -102,6 +105,7 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
 
     elseif event == "PLAYER_ENTERING_WORLD" then
         ARC.selfDirty = true
+        if ARC.InitReportLinks then ARC:InitReportLinks() end
         -- Second chance at ElvUI skinning: some ElvUI forks finish their
         -- own module setup slightly after ADDON_LOADED fires for them.
         ARC:TrySkinElvUI()
@@ -132,14 +136,20 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
         else
             ARC:Show()
         end
+        if ARC.SessionReadyCheckStarted then ARC:SessionReadyCheckStarted(initiator) end
 
     elseif event == "READY_CHECK_CONFIRM" then
-        local unit = ...
+        local unit, reply = ...
         if unit and UnitIsUnit(unit, "player") then ARC.readyCheckResponded = true end
-        RefreshUnitPublicData(unit)
+        if unit then RefreshUnitPublicData(unit) end
+        if ARC.SessionReadyCheckConfirm then ARC:SessionReadyCheckConfirm(unit, reply) end
         ARC:Render()
 
     elseif event == "READY_CHECK_FINISHED" then
+        if not ARC.readyCheckActive then return end
+        -- Save the distinction between an unanswered and a declined check
+        -- before converting both to the same red icon for the raid window.
+        if ARC.SessionReadyCheckFinished then ARC:SessionReadyCheckFinished(...) end
         ARC.readyCheckActive   = false
         ARC.readyCheckFinished = true
         -- Freeze results: anyone who never answered (still "waiting"/nil)
@@ -150,7 +160,6 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
                 e.ready = "notready"
             end
         end
-        if ARC.SessionReadyCheckFinished then ARC:SessionReadyCheckFinished() end
         if ARC:IsVisible() then ARC:Render() end
 
     elseif event == "GROUP_ROSTER_UPDATE" then
@@ -163,10 +172,10 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
 
     elseif event == "UNIT_AURA" then
         local unit = ...
-        if unit and (unit == "player" or unit:match("^party%d") or unit:match("^raid%d")) then
-            if ARC:IsVisible() then
-                RefreshUnitPublicData(unit)
-                ARC:Render()
+        if unit and (unit == "player" or unit:match("^party%d+$") or unit:match("^raid%d+$")) then
+            if ARC:IsVisible() and not ARC.demoRoster then
+                changedAuras[unit], changedRows[unit] = true, true
+                pendingRender = true
             end
             if unit == "player" then ARC.selfDirty = true end
         end
@@ -195,7 +204,11 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
         if unit and UnitExists(unit) then
             local key = I.GetUnitIdentity(unit)
             local e = key and ARC.roster[key]
-            if e then e.talents, e.lastGearScan, e.specID, e.specSource, e.sacrifice = nil, nil, nil, nil, nil end
+            if e then
+                e.specID, e.specName, e.specIcon, e.specSource, e.specRole = nil, nil, nil, nil, nil
+                e.gearChanged = true
+                e.talents, e.gear, e.lastGearScan, e.sacrifice = nil, nil, nil, nil
+            end
         end
 
     elseif event == "PLAYER_TALENT_UPDATE" or event == "ACTIVE_TALENT_GROUP_CHANGED" or event == "PLAYER_LEVEL_UP" then
@@ -221,10 +234,16 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
         if ARC:IsVisible() then ARC:Render() end
 
     elseif event == "CHAT_MSG_ADDON" then
-        local prefix, msg, _, sender = ...
-        if prefix == ARC.COMM_PREFIX then
-            HandleCommMessage(sender, msg)
-            if ARC:IsVisible() then ARC:Render() end
+        local prefix, msg, channel, sender = ...
+        if prefix == ARC.REPORT_PREFIX and ARC.HandleReportPart then
+            ARC:HandleReportPart(sender, msg, channel)
+        elseif prefix == ARC.TRASH_PREFIX and ARC.HandleTrashComm then
+            ARC:HandleTrashComm(sender, msg, channel)
+        elseif prefix == ARC.COMM_PREFIX then
+            local entry = HandleCommMessage(sender, msg)
+            if entry and entry.unit and ARC:IsVisible() and not ARC.demoRoster then
+                changedRows[entry.unit], pendingRender = true, true
+            end
         end
 
     elseif event == "INSPECT_READY" then
@@ -235,6 +254,17 @@ end)
 
 eventFrame:SetScript("OnUpdate", function(self, elapsed)
     elapsedAccum = elapsedAccum + elapsed
+    -- Coalesce bursts into a single draw per frame, even when the regular
+    -- one-second refresh is due. Ready check controls stay synchronous.
+    if pendingRender then
+        pendingRender = false
+        if ARC:IsVisible() and not ARC.demoRoster then
+            for unit in pairs(changedAuras) do RefreshUnitPublicData(unit) end
+            if elapsedAccum < ARC.REFRESH_EVERY then ARC:Render(changedRows) end
+        end
+        wipe(changedAuras)
+        wipe(changedRows)
+    end
     if elapsedAccum < ARC.REFRESH_EVERY then return end
     elapsedAccum = 0
 
@@ -244,9 +274,12 @@ eventFrame:SetScript("OnUpdate", function(self, elapsed)
     -- report even with the window closed; expiry bounds remote imbue trust.
     local lastCommAttempt = math.max(ARC.lastSelfBroadcast or 0, ARC.lastSelfBroadcastAttempt or 0)
     if (IsInGroup() or IsInRaid()) and GetTime() - lastCommAttempt >= ARC.COMM_HEARTBEAT then ARC.selfDirty = true end
-    if ARC.selfDirty then
+    if ARC.selfDirty and (IsInGroup() or IsInRaid()) then
         RefreshUnitPublicData("player")
         ARC:BroadcastSelf(false)
+    elseif ARC.selfDirty and ARC:IsVisible() and not ARC.demoRoster then
+        RefreshUnitPublicData("player")
+        ARC.selfDirty = false
     end
 
     if ARC:IsVisible() then
@@ -262,7 +295,7 @@ eventFrame:SetScript("OnUpdate", function(self, elapsed)
     end
 
     ARC.TryNextInspect()
-    if HasPlayerCheck(false) then ARC:UpdatePlayerCheck() end
+    if HasPlayerCheck(false) then ARC:UpdatePlayerCheck(true) end
 end)
 
 --=============================================================================
@@ -340,6 +373,7 @@ SlashCmdList["ARC"] = function(rawMsg)
             "  /arc options    - open the options panel",
             "  /arc check [self] - target player overview, or your own local PvE check",
             "  /arc session [start|end] - raid attendance, pulls, deaths and estimated trash inactivity",
+            "  Session Report > Chat - choose columns and a recipient, preview and send.",
             "  Right-click a player portrait or ARC row for ARC Check.",
             "  /arc raid - expected raid mode/size and loot method; also click the setup banner.",
             "  Talents = empty available talents; Self = missing class buffs. ? means unverified.",

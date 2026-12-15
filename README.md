@@ -12,7 +12,7 @@ answering ready checks automatically.
 - talents, class self-buffs, tank stance, pets, Growl and Healthstone checks
 - a clear **READY TO PULL**, **NOT READY** or **CHECK INCOMPLETE** verdict
 - standalone **ARC Check** for a targeted player, even outside your group
-- automatic raid-session reports with players, bosses, trash inactivity and loot history
+- raid reports with attendance, deaths, failed ready checks, trash inactivity and loot
 - English, Slovak and Czech interface with a per-character language choice
 - adjustable main-window opacity, a temporary 10-player demo roster and automatic optional ElvUI styling
 
@@ -33,6 +33,7 @@ ElvUI support is detected automatically.
 - `/arc options` or right-click the minimap icon — open settings
 - `/arc check` — check the targeted player, or your own character without one
 - `/arc raid` — configure expected raid size/difficulty and loot method
+- `/arc session` → **Chat** — [share a player table](docs/SESSION_REPORT.md#share-a-report-in-chat) as a clickable ARC report or compact chat text
 - `/arc session start` / `/arc session end` — record a raid session
 - `/arc help` — show every command
 
@@ -81,7 +82,7 @@ The product name is **Advanced Raid Check**, but technical identifiers remain
 
 ## Version
 
-Current version: **1.10.1**
+Current version: **1.11.0**
 
 ## License
 

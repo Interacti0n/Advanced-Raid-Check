@@ -16,6 +16,7 @@ local BOSS_RESET_MAX_DEATHS = 5
 local SESSION_RETENTION = 14 * 24 * 60 * 60
 local AUTO_EXIT_GRACE = 30
 local AUTO_RETURN_GRACE = 120
+local AUTO_RESUME_LIMIT = 15 * 60
 local MAX_READY_CHECKS = 100
 local MAX_PULLS = 200
 local MAX_LOOT_RECORDS = 500
@@ -53,7 +54,8 @@ end
 local function CurrentLocation()
     if not GetInstanceInfo then return "Unknown", 0, nil, nil end
     local name, instanceType, difficulty, _, _, _, _, instanceID = GetInstanceInfo()
-    return name or "Unknown", tonumber(difficulty) or 0, instanceType, instanceID
+    instanceID = tonumber(instanceID)
+    return name or "Unknown", tonumber(difficulty) or 0, instanceType, instanceID and instanceID > 0 and instanceID or nil
 end
 
 local function RaidInstanceState()
@@ -65,6 +67,14 @@ local function RaidInstanceState()
     local isRaid = inInstance and instanceType == "raid"
     local key = instanceID and tostring(instanceID) or (name .. ":" .. tostring(difficulty))
     return isRaid and true or false, key, name, difficulty, instanceID
+end
+
+-- During login the client can know it is in a raid before its map ID arrives.
+-- Compare two IDs or two known names, never an ID against a fallback key.
+local function DifferentRaid(session, name, instanceID)
+    if session.instanceID and instanceID then return tonumber(session.instanceID) ~= instanceID end
+    return name ~= "Unknown" and name ~= "" and session.instance and
+        session.instance ~= "Unknown" and session.instance ~= "" and name ~= session.instance
 end
 
 local function EncounterRunning()
@@ -87,13 +97,177 @@ function ARC:GetTrashSettings(session)
     return (session or self.activeSession or {}).trashSettings or ARC_DB.trashSettings or self.TRASH_DEFAULTS
 end
 
+-- Keep only a small, editable tail of the current uninterrupted interval.
+-- A peer may fill in a missed action after the local tick has already counted
+-- a gap. Recompute that tail from a fixed subtotal instead of adding it twice.
+local SYNC_WINDOW = 4
+-- Peer timestamps describe age at send time. Allow one short transit delay
+-- plus half of a 100 ms encoding step only at a remotely observed gap end.
+local REMOTE_MARGIN = 0.55
+local function RecordAction(window, at, remote)
+    local times = window.times
+    local i = #times
+    if remote then
+        while i > 0 and times[i] > at do i = i - 1 end
+        -- Different observers can timestamp the same action slightly apart.
+        if (i > 0 and at - times[i] <= REMOTE_MARGIN) or
+            (times[i+1] and times[i+1] - at <= REMOTE_MARGIN) then return false end
+        window.remote = window.remote or {}
+        window.remote[at] = true
+    elseif times[i] == at then
+        return false
+    elseif i > 1 and at - times[i-1] < 0.25 and at <= ARC.trashLastEvidence and
+        not (window.remote and window.remote[times[i]]) then
+        -- Preserve the edges of a burst. Even the shortest allowed gap is 1s.
+        times[i] = at
+        return true
+    end
+    table.insert(times, i + 1, at)
+    return true
+end
+
+-- Stage per-player counters until the pack has lasted the whole join grace.
+-- This also preserves partial intervals when someone dies or disconnects
+-- before the cutoff. Nothing transient is written to SavedVariables.
+local function ConfirmPack(now)
+    if not ARC.trashPending or now - ARC.trashCombatStartedAt < ARC:GetTrashSettings().joinGrace then return end
+    for member, totals in pairs(ARC.trashPending) do
+        member.trashEligibleSeconds = totals.trashEligibleSeconds
+        member.trashInactiveSeconds = totals.trashInactiveSeconds
+        member.trashLongestInactiveSeconds = totals.trashLongestInactiveSeconds
+    end
+    ARC.trashPending = nil
+end
+
+local function SettleTrashMember(fullName, member, state, now, action, remote)
+    local last = ARC.sessionActivity[fullName]
+    if not last or not member or not state or state.dead or not state.online then return end
+    local confirmed = math.min(now, ARC.trashLastEvidence)
+    local settings = ARC:GetTrashSettings()
+    if ARC.trashPending then
+        ConfirmPack(confirmed)
+        if ARC.trashPending then
+            local pending = ARC.trashPending
+            pending[member] = pending[member] or {
+                trashEligibleSeconds=member.trashEligibleSeconds or 0,
+                trashInactiveSeconds=member.trashInactiveSeconds or 0,
+                trashLongestInactiveSeconds=member.trashLongestInactiveSeconds or 0,
+            }
+            member = pending[member]
+        end
+    end
+    local w = state.window
+    if not w then
+        local first = math.max(last, state.eligibleSince, ARC.sessionReviveUntil[fullName] or 0)
+        w = { first=first, cursor=first, times={}, eligible=member.trashEligibleSeconds or 0,
+            idle=member.trashInactiveSeconds or 0, longest=member.trashLongestInactiveSeconds or 0,
+            threshold=ARC.sessionParticipated[fullName] and settings.activeGap or settings.joinGrace }
+        state.window = w
+    end
+    if action then
+        local at = remote or now
+        if at < w.first then return end
+        local pack = ARC.trashPack[fullName]
+        if pack then
+            if not pack[action] or at < pack[action] then pack[action] = at end
+            if not remote then pack.observed[action] = now end
+        end
+        if not RecordAction(w, at, remote) then return end
+        if remote then ARC.activeSession.sharedActivity = true end
+        ARC.sessionActivity[fullName] = math.max(last, at)
+        ARC.sessionParticipated[fullName] = true
+        -- Nothing can become idle between two confirmed actions less than
+        -- one second apart. Periodically fall through to prune the tail.
+        if not remote and at == confirmed and w.confirmed == last and at - last < 1 and
+            w.times[1] >= now - SYNC_WINDOW - 1 then
+            member.trashEligibleSeconds = w.eligible + (confirmed - w.first)
+            w.confirmed = confirmed
+            return
+        end
+    end
+
+    local cursor, threshold, idle, longest = w.cursor, w.threshold, w.idle, w.longest
+    local folded = 0
+    for i, at in ipairs(w.times) do
+        if at > confirmed then break end
+        local gap = at - cursor
+        local fromPeer = w.remote and w.remote[at]
+        if gap >= threshold and (not fromPeer or gap > threshold + REMOTE_MARGIN) then
+            idle, longest = idle + gap, math.max(longest, gap)
+        end
+        cursor, threshold = at, settings.activeGap
+        if at < now - SYNC_WINDOW then
+            if fromPeer then w.remote[at] = nil end
+            w.cursor, w.threshold, w.idle, w.longest = cursor, threshold, idle, longest
+            folded = i
+        end
+    end
+    if folded > 0 then
+        for i=1,#w.times do w.times[i] = w.times[i+folded] end
+    end
+    local gap = confirmed - cursor
+    if gap >= threshold then idle, longest = idle + gap, math.max(longest, gap) end
+    member.trashEligibleSeconds = w.eligible + math.max(0, confirmed - w.first)
+    member.trashInactiveSeconds, member.trashLongestInactiveSeconds = idle, longest
+    w.confirmed = confirmed
+end
+
+local function SuspendTrashMember(fullName, state, now)
+    if not ARC.trashCombatStartedAt or not state then return end
+    SettleTrashMember(fullName, ARC.activeSession.members[fullName], state, now)
+    ARC.sessionActivity[fullName] = nil
+    state.window = nil
+    local pack = ARC.trashPack[fullName]
+    if pack then pack.excluded, pack.observed = true, {} end
+end
+
+-- Use the same wall clock as attendance so a reload can close open intervals
+-- at the last observation. A ghost is still dead. Offline time is separate.
+local DEAD_FIELDS = { boss="bossDeadSeconds", trash="trashDeadSeconds", other="otherDeadSeconds" }
+
+local function CloseDeadTime(member, at)
+    if not member.deadSince then return end
+    local field = DEAD_FIELDS[member.deadKind] or DEAD_FIELDS.other
+    member[field] = (member[field] or 0) + math.max(0, at - member.deadSince)
+    member.deadSince, member.deadKind = nil, nil
+end
+
+local function ObserveStatus(member, state, online, dead, at)
+    member.lastSeen = at
+    if not online then
+        CloseDeadTime(member, at)
+        member.offlineSince = member.offlineSince or at
+        return
+    end
+    if member.offlineSince then
+        member.offlineSeconds = (member.offlineSeconds or 0) + math.max(0, at - member.offlineSince)
+        member.offlineSince = nil
+    end
+    if dead then
+        -- Seeing a corpse on login does not identify the fight that killed it.
+        member.deadSince = member.deadSince or at
+        member.deadKind = state.deathKind or member.deadKind or "other"
+    else
+        CloseDeadTime(member, at)
+        member.deadKind, state.deathKind = nil, nil
+    end
+end
+
 local function ObserveMember(unit, fullName, now)
     ARC.sessionMemberState = ARC.sessionMemberState or {}
     local states = ARC.sessionMemberState
     local state = states[fullName]
-    local dead = UnitIsDeadOrGhost and UnitIsDeadOrGhost(unit) or false
-    local online = not UnitIsConnected or UnitIsConnected(unit)
+    local dead = UnitIsDeadOrGhost and UnitIsDeadOrGhost(unit) and true or false
+    local online = I.IsOnline(unit)
     if not state then state = { eligibleSince = now }; states[fullName] = state end
+    if state.online and not state.dead and (dead or not online) then
+        SuspendTrashMember(fullName, state, now)
+    end
+    if not online and state.dead then dead = true end
+    if state.online ~= online or state.dead ~= dead then
+        local member = ARC.activeSession.members[fullName]
+        if member then ObserveStatus(member, state, online, dead, WallTime()) end
+    end
     if state.dead and not dead and online then
         ARC.sessionRevivedAt = ARC.sessionRevivedAt or {}
         ARC.sessionRevivedAt[fullName] = now
@@ -101,13 +275,11 @@ local function ObserveMember(unit, fullName, now)
             ARC.sessionReviveUntil[fullName] = now + ARC:GetTrashSettings().reviveGrace
             ARC.sessionActivity[fullName] = now
             ARC.sessionParticipated[fullName] = true
-            ARC.sessionInactiveCredited[fullName] = nil
         end
     end
     if (state.dead or state.online == false) and not dead and online then state.eligibleSince = now end
     if state.online == false and online and not state.dead and ARC.trashCombatStartedAt then
         ARC.sessionActivity[fullName] = now
-        ARC.sessionInactiveCredited[fullName] = nil
         ARC.sessionParticipated[fullName] = false
     end
     state.dead, state.online = dead, online
@@ -161,15 +333,90 @@ local function UpgradeSession(session)
     session.version = math.max(version, SESSION_VERSION)
 end
 
-local function PruneSessions()
+local function Nonnegative(value)
+    local n = tonumber(value)
+    if n and n >= 0 and n < math.huge then return n end
+end
+
+local function NormalizeNumbers(row, fields)
+    for _, key in ipairs(fields) do
+        if row[key] ~= nil then row[key] = Nonnegative(row[key]) end
+    end
+end
+
+-- Check saved structures before migrations or arithmetic. One corrupt report
+-- must not prevent the rest of the addon from loading.
+local function PrepareSession(session, active)
+    if type(session) ~= "table" then return false end
+    local finish = Nonnegative(session.endedAt)
+    local start = Nonnegative(session.startedAt) or finish
+    if not start or (active and (session.endedAt ~= nil or type(session.members) ~= "table"))
+        or (not active and not finish) then return false end
+    if session.instance ~= nil and type(session.instance) ~= "string" then return false end
+    session.startedAt, session.endedAt = start, finish
+    NormalizeNumbers(session, {"lastUpdatedAt","lastInsideAt","readyCheckCount","trashCombats","trashCombatSeconds","lootSerial","metricsStartedAt"})
+    session.trashCombats, session.trashCombatSeconds = session.trashCombats or 0, session.trashCombatSeconds or 0
+    session.members, session.pulls, session.loot = session.members or {}, session.pulls or {}, session.loot or {}
+    if type(session.members) ~= "table" or type(session.pulls) ~= "table" or type(session.loot) ~= "table" then return false end
+    if type(session.readyChecks) ~= "table" then session.readyChecks = nil end
+    for key, member in pairs(session.members) do
+        if type(key) ~= "string" or type(member) ~= "table" then return false end
+        member.name = type(member.name) == "string" and member.name or key
+        NormalizeNumbers(member, {"totalPresent","presentSince","lastSeen","offlineSince","offlineSeconds","pulls",
+            "deaths","bossDeaths","trashDeaths","otherDeaths","firstDeaths","trashInactiveSeconds","trashEligibleSeconds",
+            "deadSince","bossDeadSeconds","trashDeadSeconds","otherDeadSeconds","readyAttempts","rcDeclined","rcNoReply","rcOffline",
+            "trashLongestInactiveSeconds","trashPacks","trashDirect","trashPassive","trashMissed"})
+        member.totalPresent = member.totalPresent or 0
+    end
+    for _, pull in ipairs(session.pulls) do
+        if type(pull) ~= "table" or (pull.name and type(pull.name) ~= "string") then return false end
+        NormalizeNumbers(pull, {"startedAt","endedAt","duration","encounterID"})
+        if type(pull.startedUptime) ~= "number" then pull.startedUptime = nil end
+        pull.deaths = pull.deaths or {}
+        if type(pull.deaths) ~= "table" then return false end
+        for _, death in ipairs(pull.deaths) do
+            if type(death) ~= "table" or type(death.name) ~= "string" then return false end
+        end
+        if pull.firstDeath then
+            if type(pull.firstDeath) ~= "table" or type(pull.firstDeath.name) ~= "string" then return false end
+            pull.firstDeath.at = Nonnegative(pull.firstDeath.at) or 0
+        end
+    end
+    for _, entry in ipairs(session.loot) do
+        if type(entry) ~= "table" or type(entry.player) ~= "string" then return false end
+        for _, key in ipairs({"itemLink","itemName","difficultyTag","forgedTag","bossName"}) do
+            if entry[key] and type(entry[key]) ~= "string" then return false end
+        end
+        NormalizeNumbers(entry, {"at","id","quality","metadataRetryAt","variantAttempts","quantity"})
+    end
+    UpgradeSession(session)
+    return true
+end
+
+local function PreserveInvalid(session)
+    ARC_DB.sessionRecovery = ARC_DB.sessionRecovery or {}
+    table.insert(ARC_DB.sessionRecovery, { at=WallTime(), data=session })
+end
+
+local function PruneSessions(validate)
     ARC_DB.sessions = type(ARC_DB.sessions) == "table" and ARC_DB.sessions or {}
     local cutoff = WallTime() - SESSION_RETENTION
+    local recovery = ARC_DB.sessionRecovery
+    if type(recovery) ~= "table" then ARC_DB.sessionRecovery = nil
+    else
+        for i = #recovery, 1, -1 do
+            if type(recovery[i]) ~= "table" or (Nonnegative(recovery[i].at) or 0) < cutoff then
+                table.remove(recovery, i)
+            end
+        end
+    end
     for index = #ARC_DB.sessions, 1, -1 do
         local session = ARC_DB.sessions[index]
-        if type(session) ~= "table" or (session.endedAt and session.endedAt < cutoff) then
+        if type(session) == "table" and (Nonnegative(session.endedAt) or math.huge) < cutoff then
             table.remove(ARC_DB.sessions, index)
-        else
-            UpgradeSession(session)
+        elseif (validate or type(session) ~= "table" or type(session.endedAt) ~= "number")
+            and not PrepareSession(session, false) then
+            PreserveInvalid(table.remove(ARC_DB.sessions, index))
         end
     end
     table.sort(ARC_DB.sessions, function(a, b)
@@ -195,24 +442,42 @@ local function EnsureMember(session, fullName, unit)
 end
 
 function ARC:InitSessionTracker()
-    PruneSessions()
-    if type(ARC_DB.activeSession) == "table" and not ARC_DB.activeSession.endedAt then
-        UpgradeSession(ARC_DB.activeSession)
+    self.sessionReady = nil
+    if not self.resumePending then PruneSessions(true) end
+    self.resumePending = nil
+    if ARC_DB.activeSession ~= nil then
+        local owner = UnitGUID("player")
+        if not owner and type(ARC_DB.activeSession) == "table" and ARC_DB.activeSession.ownerGUID then
+            -- ADDON_LOADED can fire before the character identity is available.
+            -- Leave the saved roster and observation time untouched until login.
+            self.resumePending, self.activeSession = true, nil
+            return
+        end
+        if not PrepareSession(ARC_DB.activeSession, true) then
+            PreserveInvalid(ARC_DB.activeSession)
+            ARC_DB.activeSession, self.activeSession, self.currentEncounter = nil, nil, nil
+            return
+        end
         self.activeSession = ARC_DB.activeSession
         self.currentEncounter, self.lastLootBoss = nil, nil
         self.restoredEncounter, self.restoredEncounterEndedSince = nil, nil
-        local inRaid = RaidInstanceState()
+        local inRaid, key, name, _, instanceID = RaidInstanceState()
         local running = EncounterRunning()
         local resumedAt = WallTime()
+        local session = self.activeSession
+        local last = math.max(session.startedAt, session.lastUpdatedAt or session.lastInsideAt or 0)
+        local stale = (owner and session.ownerGUID and owner ~= session.ownerGUID) or
+            (session.automatic and (resumedAt - last > AUTO_RESUME_LIMIT or
+                (inRaid and DifferentRaid(session, name, instanceID))))
         for index, pull in ipairs(self.activeSession.pulls or {}) do
             if not pull.endedAt then
                 local recent = resumedAt - (self.activeSession.lastUpdatedAt or pull.startedAt or 0) <= 30
-                if index == #self.activeSession.pulls and inRaid and (running == true or (running == nil and recent)) then
+                if not stale and index == #self.activeSession.pulls and inRaid and (running == true or (running == nil and recent)) then
                     self.currentEncounter = pull
                     self.restoredEncounter = pull
                     pull.startedUptime = GetTime() - math.max(0, resumedAt - (pull.startedAt or resumedAt))
                 else
-                    pull.endedAt = math.max(pull.startedAt or resumedAt, self.activeSession.lastUpdatedAt or resumedAt)
+                    pull.endedAt = math.max(pull.startedAt or last, last)
                     pull.duration = math.max(0, pull.endedAt - (pull.startedAt or pull.endedAt))
                     pull.interrupted, pull.success = true, false
                 end
@@ -224,18 +489,17 @@ function ARC:InitSessionTracker()
             self.lastLootBoss = { encounterID=latest.encounterID, name=latest.name,
                 difficulty=latest.difficulty, pullIndex=lastIndex, at=latest.endedAt, afterTrash=true }
         end
-        if ARC_DB.autoSessions then
-            local inRaid, key, _, _, instanceID = RaidInstanceState()
-            if inRaid then
-                self.activeSession.automatic = true
-                self.activeSession.instanceKey = self.activeSession.instanceKey or key
-                self.activeSession.instanceID = self.activeSession.instanceID or instanceID
-            end
+        if not stale and inRaid and session.automatic then
+            session.instanceKey = session.instanceKey or key
+            session.instanceID = session.instanceID or instanceID
         end
         self.sessionActivity, self.sessionMemberState, self.sessionRevivedAt = {}, {}, {}
         -- Do not add an unobserved logout interval to player attendance.
         for _, member in pairs(self.activeSession.members or {}) do
-            local lastSeen = member.lastSeen or resumedAt
+            local lastSeen = math.min(member.lastSeen or last, last)
+            local kind = member.deadSince and member.deadKind
+            CloseDeadTime(member, lastSeen)
+            if not stale and kind and DEAD_FIELDS[kind] then member.deadKind = kind end
             if member.presentSince then
                 member.totalPresent = (member.totalPresent or 0) + math.max(0, lastSeen - member.presentSince)
                 member.presentSince = nil
@@ -245,6 +509,12 @@ function ARC:InitSessionTracker()
                 member.offlineSince = nil
             end
         end
+        if stale then
+            self:EndRaidSession("automatic", last)
+            return
+        end
+        session.ownerGUID = session.ownerGUID or owner
+        session.metricsStartedAt = session.metricsStartedAt or resumedAt
         self:UpdateSessionRoster()
         print("|cff33ff99ARC:|r " .. L("Resumed the active raid session after reload."))
     end
@@ -258,7 +528,7 @@ function ARC:UpdateSessionRoster()
     local session = self.activeSession
     if not session then return end
     if session.automatic and self.autoOutsideSince then return end
-    local now, present, petOwners = WallTime(), {}, {}
+    local now, present, petOwners, byGUID = WallTime(), {}, {}, {}
     for _, unit in ipairs(I.GetGroupUnits()) do
         if UnitExists(unit) then
             local fullName = I.GetUnitIdentity(unit)
@@ -266,31 +536,32 @@ function ARC:UpdateSessionRoster()
                 present[fullName] = true
                 local member = EnsureMember(session, fullName, unit)
                 member.guid = UnitGUID(unit)
+                if member.guid then byGUID[member.guid] = fullName end
                 local petUnit = MemberPetUnit(unit)
                 local petGUID = petUnit and UnitExists(petUnit) and UnitGUID(petUnit)
                 if petGUID then petOwners[petGUID] = fullName end
-                ObserveMember(unit, fullName, GetTime())
+                local state = ObserveMember(unit, fullName, GetTime())
+                state.unit = unit
                 member.lastSeen = now
                 if not member.presentSince then member.presentSince = now end
-                local online = (not UnitIsConnected) or UnitIsConnected(unit)
-                if not online and not member.offlineSince then member.offlineSince = now end
-                if online and member.offlineSince then
-                    member.offlineSeconds = (member.offlineSeconds or 0) + math.max(0, now - member.offlineSince)
-                    member.offlineSince = nil
-                end
-                if self.trashCombatStartedAt and self.sessionActivity and not self.sessionActivity[fullName] then
+                local online = state.online
+                if self.trashCombatStartedAt and online and not state.dead and not self.sessionActivity[fullName] then
                     self.sessionActivity[fullName] = GetTime()
+                    self.trashPack[fullName] = {observed={}, excluded=true}
                 end
             end
         end
     end
-    self.trashPetOwners = petOwners
+    self.trashPetOwners, self.sessionByGUID = petOwners, byGUID
+    self.trashRoster = nil
     for fullName, member in pairs(session.members) do
         if member.presentSince and not present[fullName] then
+            SuspendTrashMember(fullName, self.sessionMemberState[fullName], GetTime())
+            CloseDeadTime(member, now)
+            if self.sessionReady then self.sessionReady[fullName] = nil end
             member.totalPresent = member.totalPresent + math.max(0, now - member.presentSince)
             member.presentSince = nil
             if self.sessionActivity then self.sessionActivity[fullName] = nil end
-            if self.sessionInactiveCredited then self.sessionInactiveCredited[fullName] = nil end
             if self.sessionParticipated then self.sessionParticipated[fullName] = nil end
             if self.sessionMemberState then self.sessionMemberState[fullName] = nil end
             if self.sessionReviveUntil then self.sessionReviveUntil[fullName] = nil end
@@ -304,6 +575,7 @@ function ARC:UpdateSessionRoster()
 end
 
 function ARC:StartRaidSession(automatic)
+    if self.resumePending then return false end
     if self.activeSession then
         print("|cff33ff99ARC:|r " .. L("A raid session is already active."))
         return false
@@ -317,6 +589,7 @@ function ARC:StartRaidSession(automatic)
     local session = {
         version = SESSION_VERSION, startedAt = now, instance = instance, difficulty = difficulty,
         instanceID = instanceID, automatic = automatic and true or false,
+        ownerGUID = UnitGUID("player"), lastUpdatedAt = now, skipShortPacks = true, metricsStartedAt = now,
         instanceKey = instanceID and tostring(instanceID) or (instance .. ":" .. tostring(difficulty)),
         members = {}, pulls = {}, readyCheckCount = 0,
         trashCombats = 0, trashCombatSeconds = 0, loot = {}, lootSerial = 0,
@@ -330,12 +603,13 @@ function ARC:StartRaidSession(automatic)
     ARC_DB.activeSession = session
     self:UpdateSessionRoster()
     print("|cff33ff99ARC:|r " .. L("Raid session started: %s.", instance))
-    self:RefreshSessionReport()
+    self:RefreshSessionReport(nil, true)
     return true
 end
 
 local function CloseOpenMemberTimes(session, now)
     for _, member in pairs(session.members) do
+        CloseDeadTime(member, now)
         if member.presentSince then
             member.totalPresent = member.totalPresent + math.max(0, now - member.presentSince)
             member.presentSince = nil
@@ -353,7 +627,7 @@ function ARC:EndRaidSession(reason, endedAt)
         print("|cff33ff99ARC:|r " .. L("No raid session is active."))
         return false
     end
-    if self.trashCombatStartedAt then self:EndTrashCombat() end
+    if self.trashCombatStartedAt then self:EndTrashCombat(nil, true) end
     if self.currentEncounter then
         self.currentEncounter.endedAt = WallTime()
         self.currentEncounter.duration = math.max(0, GetTime() - (self.currentEncounter.startedUptime or GetTime()))
@@ -368,38 +642,56 @@ function ARC:EndRaidSession(reason, endedAt)
     ARC_DB.sessions[#ARC_DB.sessions + 1] = session
     PruneSessions()
     ARC_DB.activeSession = nil
+    self.sessionReady = nil
     self.activeSession, self.sessionActivity, self.currentEncounter = nil, nil, nil
     self.sessionMemberState, self.sessionRevivedAt = nil, nil
     self.restoredEncounter, self.restoredEncounterEndedSince = nil, nil
     self.lastLootBoss, self.pendingBonusRoll = nil, nil
-    self.trashPetOwners = nil
+    self.trashPetOwners, self.sessionByGUID, self.autoOutsideRaid, self.trashRoster = nil, nil, nil, nil
     if reason == nil or reason == "manual" then
         local inRaid, key = RaidInstanceState()
         if inRaid then ARC_DB.autoSessionSuppressedKey = key end
     end
     print("|cff33ff99ARC:|r " .. L("Raid session ended and saved."))
-    self:RefreshSessionReport(session)
+    self:RefreshSessionReport(nil, true)
     return true
 end
 
 function ARC:UpdateAutoSession()
     if not ARC_DB then return end
-    local inRaid, key = RaidInstanceState()
+    if self.resumePending then
+        if not UnitGUID("player") then return end
+        self:InitSessionTracker()
+    end
+    local session, owner = self.activeSession, UnitGUID("player")
+    if session and session.ownerGUID and owner and owner ~= session.ownerGUID then
+        self:EndRaidSession("automatic", session.lastUpdatedAt or session.startedAt)
+    elseif session and owner then
+        session.ownerGUID = owner
+    end
+    local inRaid, key, name, difficulty, instanceID = RaidInstanceState()
     if not inRaid then ARC_DB.autoSessionSuppressedKey = nil end
     if not ARC_DB.autoSessions then return end
     local now = WallTime()
     if inRaid then
         self.autoOutsideSince = nil
+        self.autoOutsideRaid = nil
         if ARC_DB.autoSessionSuppressedKey and ARC_DB.autoSessionSuppressedKey ~= key then
             ARC_DB.autoSessionSuppressedKey = nil
         end
         local session = self.activeSession
         if session then
-            session.returningFromWipe = UnitIsDeadOrGhost and UnitIsDeadOrGhost("player") or nil
-            session.lastInsideAt = now
-            if session.automatic and session.instanceKey and session.instanceKey ~= key then
-                self:EndRaidSession("automatic", now)
+            if session.automatic and DifferentRaid(session, name, instanceID) then
+                self:EndRaidSession("automatic", session.lastInsideAt or session.lastUpdatedAt or now)
                 session = nil
+            else
+                session.returningFromWipe = UnitIsDeadOrGhost and UnitIsDeadOrGhost("player") or nil
+                session.lastInsideAt = now
+                if session.automatic then
+                    if instanceID then session.instanceID, session.instanceKey = instanceID, key end
+                    if name ~= "Unknown" and name ~= "" then session.instance = name end
+                    if difficulty > 0 and session.difficulty == 0 then session.difficulty = difficulty end
+                end
             end
         end
         if not session and ARC_DB.autoSessionSuppressedKey ~= key and (IsInRaid() or IsInGroup()) then
@@ -408,6 +700,8 @@ function ARC:UpdateAutoSession()
     else
         local session = self.activeSession
         if session and session.automatic then
+            self.autoOutsideRaid = true
+            if self.trashCombatStartedAt then self:EndTrashCombat(nil, true) end
             local grouped = IsInRaid() or IsInGroup()
             if grouped and UnitIsDeadOrGhost and UnitIsDeadOrGhost("player") then
                 session.returningFromWipe = true
@@ -478,7 +772,11 @@ function ARC:RequestDeleteRaidSession(session)
             button1 = DELETE or "Delete",
             button2 = CANCEL or "Cancel",
             OnAccept = function(_, data)
-                ARC:DeleteRaidSession(data or ARC.pendingDeleteSession)
+                local target = data or ARC.pendingDeleteSession
+                if target and target == ARC.pendingDeleteSession and ARC.sessionFrame and
+                    ARC.sessionFrame:IsShown() and ARC.sessionFrame.selectedSession == target then
+                    ARC:DeleteRaidSession(target)
+                end
                 ARC.pendingDeleteSession = nil
             end,
             OnCancel = function() ARC.pendingDeleteSession = nil end,
@@ -497,7 +795,10 @@ end
 function ARC:SessionEncounterStart(encounterID, encounterName, difficultyID, groupSize)
     local session = self.activeSession
     if not session then return end
-    if self.currentEncounter and self.currentEncounter.encounterID == tonumber(encounterID) then return end
+    if self.currentEncounter then
+        if self.currentEncounter.encounterID == tonumber(encounterID) then return end
+        self:InterruptEncounter()
+    end
     if self.trashCombatStartedAt then self:EndTrashCombat() end
     local pull = {
         encounterID = tonumber(encounterID) or 0, name = encounterName or "Unknown boss",
@@ -511,12 +812,13 @@ function ARC:SessionEncounterStart(encounterID, encounterName, difficultyID, gro
     self.restoredEncounter, self.restoredEncounterEndedSince = nil, nil
     self.lastLootBoss = nil
     for _, unit in ipairs(I.GetGroupUnits()) do
-        if UnitExists(unit) and ((not UnitIsConnected) or UnitIsConnected(unit)) then
+        if UnitExists(unit) and I.IsOnline(unit) then
             local fullName = I.GetUnitIdentity(unit)
             local member = fullName and session.members[fullName]
             if member and member.presentSince and not pull.unrecorded then member.pulls = (member.pulls or 0) + 1 end
         end
     end
+    self:RefreshSessionReport(nil, true)
 end
 
 function ARC:SessionEncounterEnd(encounterID, encounterName, difficultyID, groupSize, success)
@@ -545,12 +847,24 @@ function ARC:SessionEncounterEnd(encounterID, encounterName, difficultyID, group
     else
         self.lastLootBoss = nil
     end
-    self:RefreshSessionReport()
+    self:RefreshSessionReport(nil, true)
+end
+
+function ARC:InterruptEncounter()
+    local pull = self.currentEncounter
+    if not pull then return end
+    local now = GetTime()
+    local stopped = self.restoredEncounterEndedSince or now
+    pull.endedAt = WallTime() - math.floor(now - stopped)
+    pull.duration = math.max(0, stopped - (pull.startedUptime or stopped))
+    pull.interrupted, pull.success = true, false
+    self.currentEncounter, self.restoredEncounter, self.restoredEncounterEndedSince = nil, nil, nil
+    self:RefreshSessionReport(nil, true)
 end
 
 function ARC:CheckRestoredEncounter()
-    local pull = self.restoredEncounter
-    if not pull or self.currentEncounter ~= pull then return end
+    -- ENCOUNTER_END can go missing both during a reload and in normal play.
+    if not self.currentEncounter then return end
     if EncounterRunning() ~= false then
         self.restoredEncounterEndedSince = nil
         return
@@ -558,38 +872,39 @@ function ARC:CheckRestoredEncounter()
     local now = GetTime()
     self.restoredEncounterEndedSince = self.restoredEncounterEndedSince or now
     if now - self.restoredEncounterEndedSince < 6 then return end
-    -- ENCOUNTER_END can be missed during reload. Never invent a kill or wipe.
-    pull.endedAt, pull.duration = WallTime(), math.max(0, now - (pull.startedUptime or now))
-    pull.interrupted, pull.success = true, false
-    self.currentEncounter, self.restoredEncounter, self.restoredEncounterEndedSince = nil, nil, nil
-    self:RefreshSessionReport()
+    self:InterruptEncounter()
 end
 
 function ARC:StartTrashCombat(enemyGUID)
     if not self.activeSession or self.currentEncounter or EncounterRunning() == true or self.trashCombatStartedAt then return end
     local now = GetTime()
     self.trashCombatStartedAt = now
-    self.trashLastTick = now
     self.trashLastEvidence = now
     self.trashEnemies = {}
     if enemyGUID then self.trashEnemies[enemyGUID] = true end
     self.trashAllDeadAt = nil
     self.trashPetOwners = {}
     if self.lastLootBoss then self.lastLootBoss.afterTrash = true end
-    self.sessionActivity = self.sessionActivity or {}
-    self.sessionInactiveCredited = {}
+    self.sessionActivity = {}
+    self.trashPack = {}
+    self.trashPending = self.activeSession.skipShortPacks and {} or nil
+    self.trashSync = { anchor=enemyGUID, sentAt=now, started=WallTime(), received={}, enemies={} }
+    if enemyGUID then self.trashSync.enemies[enemyGUID] = true end
     self.sessionParticipated, self.sessionReviveUntil = {}, {}
     for _, unit in ipairs(I.GetGroupUnits()) do
         if UnitExists(unit) then
             local fullName = I.GetUnitIdentity(unit)
             if fullName then
-                self.sessionActivity[fullName] = now
-                ObserveMember(unit, fullName, now)
+                local state = ObserveMember(unit, fullName, now)
+                state.unit, state.window = unit, nil
+                self.sessionActivity[fullName] = state.online and not state.dead and now or nil
                 local revived = self.sessionRevivedAt and self.sessionRevivedAt[fullName]
                 if revived and now - revived < self:GetTrashSettings().reviveGrace then
                     self.sessionReviveUntil[fullName] = revived + self:GetTrashSettings().reviveGrace
                     self.sessionParticipated[fullName] = true
                 end
+                self.trashPack[fullName] = { observed={},
+                    excluded=not self.sessionActivity[fullName] or self.sessionReviveUntil[fullName] ~= nil }
                 local petUnit = MemberPetUnit(unit)
                 local petGUID = petUnit and UnitExists(petUnit) and UnitGUID(petUnit)
                 if petGUID then self.trashPetOwners[petGUID] = fullName end
@@ -598,43 +913,36 @@ function ARC:StartTrashCombat(enemyGUID)
     end
 end
 
-local function CreditTrashInterval(fullName, member, now, checkEligibility)
-    local lastActivity = ARC.sessionActivity and ARC.sessionActivity[fullName]
-    if not member or not lastActivity then return end
-    local graceUntil = ARC.sessionReviveUntil and ARC.sessionReviveUntil[fullName]
-    local interval = math.max(0, now - math.max(lastActivity, graceUntil or lastActivity))
-    local settings = ARC:GetTrashSettings()
-    local threshold = ARC.sessionParticipated and ARC.sessionParticipated[fullName] and settings.activeGap or settings.joinGrace
-    if interval < threshold then return end
-    if checkEligibility then
-        local eligible = false
-        for _, unit in ipairs(I.GetGroupUnits()) do
-            if UnitExists(unit) and I.GetUnitIdentity(unit) == fullName then
-                eligible = ((not UnitIsConnected) or UnitIsConnected(unit)) and
-                    ((not UnitIsDeadOrGhost) or not UnitIsDeadOrGhost(unit))
-                break
-            end
-        end
-        if not eligible then return end
-    end
-    ARC.sessionInactiveCredited = ARC.sessionInactiveCredited or {}
-    local credited = ARC.sessionInactiveCredited[fullName] or 0
-    member.trashInactiveSeconds = (member.trashInactiveSeconds or 0) + math.max(0, interval - credited)
-    ARC.sessionInactiveCredited[fullName] = math.max(credited, interval)
-    member.trashLongestInactiveSeconds = math.max(member.trashLongestInactiveSeconds or 0, interval)
-end
-
-function ARC:EndTrashCombat(endedAt)
+function ARC:EndTrashCombat(endedAt, interrupted)
     local session = self.activeSession
     if not session or not self.trashCombatStartedAt then return end
     endedAt = tonumber(endedAt) or self.trashLastEvidence or GetTime()
-    endedAt = math.max(self.trashCombatStartedAt, endedAt)
+    endedAt = math.max(self.trashCombatStartedAt, math.min(endedAt, self.trashLastEvidence))
     self:AccumulateTrashInactivity(endedAt)
+    if (not interrupted or self.trashAllDeadAt or GetTime() - endedAt >= TRASH_IDLE_END_AFTER)
+        and endedAt - self.trashCombatStartedAt >= self:GetTrashSettings().joinGrace then
+        for key, pack in pairs(self.trashPack) do
+            local member, state = session.members[key], self.sessionMemberState[key]
+            if member and state and not pack.excluded and member.presentSince and
+                state.unit and UnitGUID(state.unit) == member.guid and member.guid then
+                member.trashPacks = (member.trashPacks or 0) + 1
+                if pack.direct and pack.direct <= endedAt then
+                    member.trashDirect = (member.trashDirect or 0) + 1
+                elseif pack.passive and pack.passive <= endedAt then
+                    member.trashPassive = (member.trashPassive or 0) + 1
+                else
+                    member.trashMissed = (member.trashMissed or 0) + 1
+                end
+            end
+        end
+    end
+    for _,state in pairs(self.sessionMemberState) do state.window = nil end
     session.trashCombats = session.trashCombats + 1
     session.trashCombatSeconds = session.trashCombatSeconds + (endedAt - self.trashCombatStartedAt)
-    self.trashCombatStartedAt, self.trashLastTick, self.trashLastEvidence = nil, nil, nil
+    self.trashCombatStartedAt, self.trashLastEvidence = nil, nil
     self.trashEnemies, self.trashAllDeadAt = nil, nil
-    self.sessionInactiveCredited = nil
+    self.trashPack, self.trashSync = nil, nil
+    self.trashPending = nil
     self.sessionParticipated, self.sessionReviveUntil = nil, nil
 end
 
@@ -642,25 +950,109 @@ function ARC:AccumulateTrashInactivity(now)
     local session = self.activeSession
     if not session or not self.trashCombatStartedAt or self.currentEncounter then return end
     now = math.min(now, self.trashLastEvidence or now)
-    local previous = self.trashLastTick or now
-    self.trashLastTick = now
+    ConfirmPack(now)
     for _, unit in ipairs(I.GetGroupUnits()) do
         local fullName = UnitExists(unit) and I.GetUnitIdentity(unit)
-        local state = fullName and ObserveMember(unit, fullName, GetTime())
-        if UnitExists(unit) and ((not UnitIsConnected) or UnitIsConnected(unit)) and
-            ((not UnitIsDeadOrGhost) or not UnitIsDeadOrGhost(unit)) then
-            local fullName = I.GetUnitIdentity(unit)
-            local member = fullName and session.members[fullName]
-            if member then
-                local delta = math.max(0, now - math.max(previous, state and state.eligibleSince or previous))
-                member.trashEligibleSeconds = (member.trashEligibleSeconds or 0) + delta
-            end
-            CreditTrashInterval(fullName, member, now)
-        else
-            local fullName = UnitExists(unit) and I.GetUnitIdentity(unit)
-            if fullName and self.sessionActivity then
-                self.sessionActivity[fullName] = now
-                if self.sessionInactiveCredited then self.sessionInactiveCredited[fullName] = nil end
+        if fullName then
+            local state = ObserveMember(unit, fullName, GetTime())
+            SettleTrashMember(fullName, session.members[fullName], state, now)
+        end
+    end
+end
+
+local function ExpiredTrashEnd(self, now)
+    if self.trashAllDeadAt and now - self.trashAllDeadAt >= TRASH_DEAD_END_AFTER then
+        return self.trashAllDeadAt
+    elseif self.trashLastEvidence and now - self.trashLastEvidence >= TRASH_IDLE_END_AFTER then
+        return self.trashLastEvidence
+    end
+end
+
+-- A packet contains a roster fingerprint and two ages per member in sorted
+-- GUID order. A roster change or missing GUID costs a sample, never a guess.
+local function TrashRoster(self)
+    if self.trashRoster then return self.trashRoster end
+    local guids, names, hash = {}, {}, 17
+    for guid in pairs(self.sessionByGUID or {}) do guids[#guids+1] = guid end
+    if #guids < 2 or #guids > 40 then return end
+    table.sort(guids)
+    for _,guid in ipairs(guids) do
+        local key = self.sessionByGUID[guid]
+        local short = self.activeSession.members[key].name
+        names[key] = guid
+        if short and short ~= key then
+            if names[short] == nil then names[short] = guid else names[short] = false end
+        end
+        for i=1,#guid do hash = (hash * 131 + guid:byte(i)) % 2147483647 end
+        hash = hash * 131 % 2147483647
+    end
+    self.trashRoster = { guids=guids, names=names, hash=tostring(hash) }
+    return self.trashRoster
+end
+
+local function EncodeAge(observed, kind, now, confirmed)
+    local at = observed and observed[kind]
+    if not at or at > confirmed or now - at > SYNC_WINDOW then return "--" end
+    observed[kind] = nil -- never forward received actions
+    return string.format("%02d", math.floor((now - at) * 10 + 0.5))
+end
+
+local function ShareTrash(self, now)
+    local sync = self.trashSync
+    if not sync.anchor or now - sync.sentAt < 2 then return end
+    sync.sentAt = now
+    local roster = TrashRoster(self)
+    if not roster then return end
+    local samples, changed = {}, false
+    for i,guid in ipairs(roster.guids) do
+        local pack = self.trashPack[self.sessionByGUID[guid]]
+        local seen = pack and pack.observed
+        samples[i] = EncodeAge(seen, "direct", now, self.trashLastEvidence) ..
+            EncodeAge(seen, "passive", now, self.trashLastEvidence)
+        if samples[i] ~= "----" then changed = true end
+    end
+    if changed then
+        self:SendAddonPayload(table.concat({WallTime(),sync.anchor,roster.hash,table.concat(samples)}, "^"),
+            self.TRASH_PREFIX)
+    end
+end
+
+function ARC:HandleTrashComm(sender, msg, channel)
+    local sync, now = self.trashSync, GetTime()
+    if not sync or self.currentEncounter or ExpiredTrashEnd(self, now) or
+        type(sender) ~= "string" or type(msg) ~= "string" or #msg > self.COMM_MAX_BYTES or
+        channel ~= (IsInRaid() and "RAID" or "PARTY") then return end
+    local stamp, enemy, hash, samples = msg:match("^(%d+)%^([%w%-]+)%^(%d+)%^([%d%-]+)$")
+    stamp = tonumber(stamp)
+    if not stamp or stamp < sync.started or not sync.enemies[enemy] or
+        math.abs(WallTime()-stamp) > SYNC_WINDOW then return end
+    local roster = TrashRoster(self)
+    if not roster or hash ~= roster.hash or #samples ~= 4 * #roster.guids then return end
+    local from = roster.names[(sender:gsub("%s+", ""))]
+    local own = UnitGUID("player")
+    if not own or not from or from == own or (sync.received[from] or -1) >= stamp then return end
+    local source = self.sessionMemberState[self.sessionByGUID[from]]
+    if not source or not source.unit or UnitGUID(source.unit) ~= from or
+        not I.IsOnline(source.unit) then return end
+    -- Validate the complete packet before applying any of its observations.
+    for pos=1,#samples,2 do
+        local code = samples:sub(pos,pos+1)
+        if code ~= "--" and (not code:match("^%d%d$") or tonumber(code)>SYNC_WINDOW*10) then return end
+    end
+    sync.received[from] = stamp
+    for i,guid in ipairs(roster.guids) do
+        local key = self.sessionByGUID[guid]
+        local state = self.sessionMemberState[key]
+        local pos = (i-1)*4+1
+        if guid ~= own and state and state.unit and self.sessionActivity[key] and
+            samples:sub(pos,pos+3) ~= "----" and UnitGUID(state.unit) == guid then
+            ObserveMember(state.unit, key, now)
+            for offset=0,2,2 do
+                local age = tonumber(samples:sub(pos+offset,pos+offset+1))
+                if age then
+                    SettleTrashMember(key, self.activeSession.members[key], state, now,
+                        offset == 0 and "direct" or "passive", now - age / 10)
+                end
             end
         end
     end
@@ -668,13 +1060,12 @@ end
 
 function ARC:TickTrashInactivity()
     if not self.activeSession or not self.trashCombatStartedAt or self.currentEncounter then return end
-    local wallNow = GetTime()
-    -- Never count the anti-stuck grace period beyond the last combat evidence.
-    self:AccumulateTrashInactivity(wallNow)
-    if self.trashAllDeadAt and wallNow - self.trashAllDeadAt >= TRASH_DEAD_END_AFTER then
-        self:EndTrashCombat(self.trashAllDeadAt)
-    elseif self.trashLastEvidence and wallNow - self.trashLastEvidence >= TRASH_IDLE_END_AFTER then
-        self:EndTrashCombat(self.trashLastEvidence)
+    local now = GetTime()
+    local endedAt = ExpiredTrashEnd(self, now)
+    if endedAt then self:EndTrashCombat(endedAt)
+    else
+        self:AccumulateTrashInactivity(now)
+        ShareTrash(self, now)
     end
 end
 
@@ -865,6 +1256,7 @@ function ARC:ResolveSessionLoot(session, final)
     session = session or self.activeSession
     if not session or type(session.loot) ~= "table" then return end
     local reads, now, total = 0, GetTime(), #session.loot
+    if total == 0 then return end
     local start = lootResolutionCursors[session] or total
     for step = 1, total do
         local index = ((start - step) % total) + 1
@@ -873,6 +1265,7 @@ function ARC:ResolveSessionLoot(session, final)
             local unresolved = entry.metadataResolvedLink ~= entry.itemLink or entry.metadataPending or entry.variantPending
             if unresolved and (final or not entry.metadataRetryAt or now >= entry.metadataRetryAt or entry.metadataRetryAt - now > 5) then
                 ResolveLootMetadata(entry)
+                if self.sessionFrame then self.sessionFrame.lootDirty = true end
                 reads = reads + 1
             end
         end
@@ -908,7 +1301,7 @@ function ARC:RecordSessionLoot(playerKey, itemLink, quantity, bonus, context, or
                     prior.itemLink, prior.itemID, prior.quantity, prior.bonusResult =
                         itemLink, ItemIDFromLink(itemLink), quantity, "item"
                     ResolveLootMetadata(prior)
-                    self:RefreshSessionReport()
+                    self:RefreshSessionReport(nil, true, true)
                 end
                 return prior
             end
@@ -943,7 +1336,7 @@ function ARC:RecordSessionLoot(playerKey, itemLink, quantity, bonus, context, or
     ResolveLootMetadata(entry)
     if entry.epicOnly and entry.quality and entry.quality < 4 then return nil end
     session.loot[#session.loot + 1] = entry
-    self:RefreshSessionReport()
+    self:RefreshSessionReport(nil, true, true)
     return entry
 end
 
@@ -1023,8 +1416,14 @@ end
 local ACTIVE_EVENTS = {
     SWING_DAMAGE=true, RANGE_DAMAGE=true, SPELL_DAMAGE=true, SPELL_PERIODIC_DAMAGE=true,
     SWING_MISSED=true, RANGE_MISSED=true, SPELL_MISSED=true, SPELL_CAST_START=true,
-    DAMAGE_SHIELD=true, SPELL_HEAL=true, SPELL_PERIODIC_HEAL=true,
+    SPELL_HEAL=true, SPELL_PERIODIC_HEAL=true,
     SPELL_CAST_SUCCESS=true, SPELL_INTERRUPT=true, SPELL_DISPEL=true, SPELL_STOLEN=true,
+}
+
+-- These events may continue with no further input. They still reset the
+-- normal idle timer, but cannot by themselves earn a direct-action pack.
+local PASSIVE_EVENTS = {
+    SWING_DAMAGE=true, SWING_MISSED=true, SPELL_PERIODIC_DAMAGE=true, SPELL_PERIODIC_HEAL=true,
 }
 
 local TRASH_EVIDENCE_EVENTS = {
@@ -1033,15 +1432,22 @@ local TRASH_EVIDENCE_EVENTS = {
     SPELL_INTERRUPT=true, SPELL_DISPEL=true, SPELL_STOLEN=true,
 }
 
-local function ResolveCombatMember(session, sourceGUID, sourceName)
+local function HasFlag(flags, mask)
+    return math.floor(flags / mask) % 2 == 1
+end
+
+local function ResolveCombatMember(session, sourceGUID, sourceName, flags)
     if sourceGUID then
-        for key, candidate in pairs(session.members) do
-            if candidate.presentSince and candidate.guid == sourceGUID then return key, candidate, false end
-        end
+        local key = ARC.sessionByGUID and ARC.sessionByGUID[sourceGUID]
+        local member = key and session.members[key]
+        if member and member.presentSince and member.guid == sourceGUID then return key, member, false end
         local owner = ARC.trashPetOwners and ARC.trashPetOwners[sourceGUID]
         if owner and session.members[owner] then return owner, session.members[owner], true end
         return nil -- Never confuse a same-named pet/NPC with a raid player.
     end
+    if type(flags) == "number" and (HasFlag(flags, COMBATLOG_OBJECT_TYPE_PET or 0x1000)
+        or HasFlag(flags, COMBATLOG_OBJECT_TYPE_NPC or 0x800)
+        or HasFlag(flags, COMBATLOG_OBJECT_TYPE_GUARDIAN or 0x2000)) then return nil end
     local fullName = PlayerKey(sourceName)
     local member = fullName and session.members[fullName]
     if member and member.presentSince then return fullName, member, false end
@@ -1055,6 +1461,17 @@ local function ResolveCombatMember(session, sourceGUID, sourceName)
     if matchedKey then return matchedKey, matchedMember, false end
 end
 
+-- Some cores omit flags. Reject explicit friendly/group/player targets while
+-- retaining neutral NPCs and the GUID-only fallback for those cores.
+local function PossibleEnemy(guid, flags)
+    if not guid or guid == "0x0000000000000000" then return false end
+    if type(flags) ~= "number" or flags == 0 then return true end
+    return flags % 8 == 0 -- no mine, party or raid affiliation
+        and not HasFlag(flags, COMBATLOG_OBJECT_REACTION_FRIENDLY or 0x10)
+        and not HasFlag(flags, COMBATLOG_OBJECT_CONTROL_PLAYER or 0x100)
+        and not HasFlag(flags, COMBATLOG_OBJECT_TYPE_PLAYER or 0x400)
+end
+
 local function HasTrackedEnemy(enemies)
     for _ in pairs(enemies or {}) do return true end
     return false
@@ -1062,23 +1479,53 @@ end
 
 function ARC:SessionCombatLog(...)
     local session = self.activeSession
-    if not session then return end
-    local _, subevent, _, sourceGUID, sourceName, _, _, destGUID, destName = ...
-    local sourceFullName, sourceMember, sourceIsPet = ResolveCombatMember(session, sourceGUID, sourceName)
-    local destFullName, destMember, destIsPet = ResolveCombatMember(session, destGUID, destName)
+    if not session or (session.automatic and self.autoOutsideRaid) then return end
+    local _, subevent, _, sourceGUID, sourceName, sourceFlags, _, destGUID, destName, destFlags = ...
+    local death = subevent == "UNIT_DIED"
+    local evidence = not self.currentEncounter and TRASH_EVIDENCE_EVENTS[subevent]
+    local activity = not self.currentEncounter and ACTIVE_EVENTS[subevent]
+    if not death and not evidence and not (activity and self.trashCombatStartedAt) then return end
+    if (subevent == "SWING_MISSED" and select(12, ...) == "EVADE") or
+        ((subevent == "SPELL_MISSED" or subevent == "RANGE_MISSED") and select(15, ...) == "EVADE") then return end
+    local now = GetTime()
+    -- Check the deadline before a new event can extend a pack that already
+    -- ended between periodic updates.
+    if self.trashCombatStartedAt then
+        local endedAt = ExpiredTrashEnd(self, now)
+        if endedAt then self:EndTrashCombat(endedAt) end
+    end
+    local sourceFullName, sourceMember, sourceIsPet
+    if not death then sourceFullName, sourceMember, sourceIsPet = ResolveCombatMember(session, sourceGUID, sourceName, sourceFlags) end
+    local destFullName, destMember, destIsPet
+    if death or evidence then destFullName, destMember, destIsPet = ResolveCombatMember(session, destGUID, destName, destFlags) end
+    -- A cast alone can be a mount, food or a personal buff. Count targeted
+    -- casts at enemies or other party members. Untargeted/self casts qualify
+    -- through their actual damage, healing, interrupt or dispel events.
+    if activity and (subevent == "SPELL_CAST_START" or subevent == "SPELL_CAST_SUCCESS") then
+        if not destGUID or destGUID == sourceGUID or (sourceMember and sourceMember.guid == destGUID)
+            or destGUID == "0x0000000000000000" then
+            activity = false
+        elseif not (self.sessionByGUID and self.sessionByGUID[destGUID]) and not PossibleEnemy(destGUID, destFlags) then
+            activity = false
+        end
+    end
 
     -- A real exchange between a group member (or their pet) and an external
     -- unit opens/keeps the pack. Combat flags alone are deliberately ignored.
-    if not self.currentEncounter and TRASH_EVIDENCE_EVENTS[subevent] then
+    if evidence then
         local enemyGUID
-        if sourceMember and not destMember then enemyGUID = destGUID
-        elseif destMember and not sourceMember then enemyGUID = sourceGUID end
+        if sourceMember then
+            if not destMember and PossibleEnemy(destGUID, destFlags) then enemyGUID = destGUID
+            elseif subevent ~= "SPELL_DISPEL" then activity = false end
+        elseif destMember and PossibleEnemy(sourceGUID, sourceFlags) then enemyGUID = sourceGUID end
         if enemyGUID then
             if not self.trashCombatStartedAt then self:StartTrashCombat(enemyGUID) end
             if self.trashCombatStartedAt then
                 self.trashEnemies = self.trashEnemies or {}
                 self.trashEnemies[enemyGUID] = true
-                self.trashLastEvidence = GetTime()
+                self.trashSync.enemies[enemyGUID] = true
+                self.trashSync.anchor = enemyGUID
+                self.trashLastEvidence = now
                 self.trashAllDeadAt = nil
             end
         end
@@ -1086,43 +1533,41 @@ function ARC:SessionCombatLog(...)
 
     -- Pet events may prove that the pack exists, but never credit the owner as
     -- active. Sending a pet while the player idles must still accrue inactivity.
-    if ACTIVE_EVENTS[subevent] and sourceMember and not sourceIsPet and self.trashCombatStartedAt and not self.currentEncounter then
-        local fullName, member = sourceFullName, sourceMember
-        if fullName and member then
-            for _, unit in ipairs(I.GetGroupUnits()) do
-                if UnitExists(unit) and I.GetUnitIdentity(unit) == fullName then
-                    ObserveMember(unit, fullName, GetTime())
-                    break
-                end
-            end
-            -- Close the previous interval before overwriting its start time.
-            -- Accumulation is idempotent, even if a tick just credited it.
-            CreditTrashInterval(fullName, member, math.min(GetTime(), self.trashLastEvidence or GetTime()), true)
-            self.sessionActivity = self.sessionActivity or {}
-            self.sessionActivity[fullName] = GetTime()
-            self.sessionParticipated[fullName] = true
-            if self.sessionInactiveCredited then self.sessionInactiveCredited[fullName] = nil end
+    if activity and sourceMember and not sourceIsPet and self.trashCombatStartedAt then
+        local state = self.sessionMemberState[sourceFullName]
+        local unit = state and state.unit
+        local matches = unit and (sourceGUID and UnitGUID(unit) == sourceGUID or
+            not sourceGUID and I.GetUnitIdentity(unit) == sourceFullName)
+        if unit and not matches then
+            -- The raid may have been reordered before GROUP_ROSTER_UPDATE.
+            self:UpdateSessionRoster()
+            state = self.sessionMemberState[sourceFullName]
+            unit = state and state.unit
+            matches = unit and (not sourceGUID or UnitGUID(unit) == sourceGUID)
+        end
+        if matches then
+            ObserveMember(unit, sourceFullName, now)
+            local spellID = select(12, ...)
+            local passive = PASSIVE_EVENTS[subevent] or spellID == 75 or spellID == 6603 -- Auto Shot / Attack
+            SettleTrashMember(sourceFullName, sourceMember, state, now, passive and "passive" or "direct")
         end
     end
 
-    if subevent == "UNIT_DIED" and self.trashCombatStartedAt and destGUID and self.trashEnemies and self.trashEnemies[destGUID] then
+    if death and self.trashCombatStartedAt and destGUID and self.trashEnemies and self.trashEnemies[destGUID] then
         self.trashEnemies[destGUID] = nil
-        self.trashLastEvidence = GetTime()
-        if not HasTrackedEnemy(self.trashEnemies) then self.trashAllDeadAt = GetTime() end
+        self.trashLastEvidence = now
+        if not HasTrackedEnemy(self.trashEnemies) then self.trashAllDeadAt = now end
     end
 
-    if subevent == "UNIT_DIED" and destName and not destIsPet then
+    if death and not destIsPet then
         local fullName, member = destFullName, destMember
         if member then
-            if self.trashCombatStartedAt then
-                CreditTrashInterval(fullName, member, math.min(GetTime(), self.trashLastEvidence or GetTime()))
-                self.sessionActivity[fullName] = GetTime()
-                self.sessionInactiveCredited[fullName] = nil
-            end
-            self.sessionMemberState = self.sessionMemberState or {}
-            local state = self.sessionMemberState[fullName] or {}
+            local state = self.sessionMemberState[fullName]
+            if not state or state.deathKind then return end
+            SuspendTrashMember(fullName, state, now)
             state.dead = true
-            self.sessionMemberState[fullName] = state
+            state.deathKind = self.currentEncounter and "boss" or (self.trashCombatStartedAt and "trash" or "other")
+            ObserveStatus(member, state, state.online, true, WallTime())
             member.deaths = (member.deaths or 0) + 1
             if self.currentEncounter then
                 member.bossDeaths = (member.bossDeaths or 0) + 1
@@ -1133,7 +1578,7 @@ function ARC:SessionCombatLog(...)
                     pull.firstDeath = death
                     member.firstDeaths = (member.firstDeaths or 0) + 1
                 end
-            elseif self.trashCombatStartedAt then
+            elseif state.deathKind == "trash" then
                 member.trashDeaths = (member.trashDeaths or 0) + 1
             else
                 member.otherDeaths = (member.otherDeaths or 0) + 1
@@ -1142,10 +1587,62 @@ function ARC:SessionCombatLog(...)
     end
 end
 
-function ARC:SessionReadyCheckFinished()
+-- Keep only the original participants until the check finishes. Raid unit
+-- tokens may be reused, and an offline member may not have a GUID.
+function ARC:SessionReadyCheckStarted(initiator)
     local session = self.activeSession
-    if not session then return end
-    session.readyCheckCount = math.min(MAX_READY_CHECKS, (session.readyCheckCount or #(session.readyChecks or {})) + 1)
+    self.sessionReady = nil
+    if not session or (session.readyCheckCount or 0) >= MAX_READY_CHECKS then return end
+    self:UpdateSessionRoster()
+    local cohort = {}
+    self.sessionReady = cohort
+    local starter = type(initiator) == "string" and initiator:gsub("%s+", "")
+    for key, member in pairs(session.members) do
+        if member.presentSince then
+            local e = self.roster[key]
+            cohort[key] = { guid=member.guid, status=e and e.ready, offline=member.offlineSince ~= nil,
+                started=starter == key or starter == member.name }
+        end
+    end
+end
+
+function ARC:SessionReadyCheckConfirm(unit, reply)
+    if not self.sessionReady or not unit or not UnitExists(unit) then return end
+    local key = I.GetUnitIdentity(unit)
+    local row = self.sessionReady[key]
+    if not row or (row.guid and row.guid ~= UnitGUID(unit)) then return end
+    if reply == true or reply == 1 then row.reply = "ready"
+    elseif reply == false or reply == 0 then row.reply = "notready"
+    elseif self.roster[key] then row.reply = self.roster[key].ready end
+end
+
+function ARC:SessionReadyCheckFinished(preempted)
+    local session = self.activeSession
+    local cohort = self.sessionReady
+    self.sessionReady = nil
+    if not session or preempted == true or preempted == 1 then return end
+    local count = session.readyCheckCount or #(session.readyChecks or {})
+    if count >= MAX_READY_CHECKS then return end
+    session.readyCheckCount = count + 1
+    if not cohort then return end
+    for _, unit in ipairs(I.GetGroupUnits()) do
+        local key = UnitExists(unit) and I.GetUnitIdentity(unit)
+        local row, member = cohort[key], session.members[key]
+        local guid = row and UnitGUID(unit)
+        if row and member and member.presentSince and (not row.guid or not guid or row.guid == guid) then
+            cohort[key] = nil
+            local e = self.roster[key]
+            local status = row.reply or (e and e.ready) or row.status
+            member.readyAttempts = (member.readyAttempts or 0) + 1
+            if not I.IsOnline(unit) or status == "offline" or (row.offline and status ~= "ready") then
+                member.rcOffline = (member.rcOffline or 0) + 1
+            elseif status == "notready" then
+                member.rcDeclined = (member.rcDeclined or 0) + 1
+            elseif status ~= "ready" and not row.started then
+                member.rcNoReply = (member.rcNoReply or 0) + 1
+            end
+        end
+    end
 end
 
 local function ReadyCheckCount(session)
@@ -1159,10 +1656,16 @@ local function BossKey(pull, fallback)
 end
 
 local function PullResult(pull, interruptedLabel)
+    if not pull.endedAt then return "IN PROGRESS" end
     if pull.success then return "KILL" end
     if pull.interrupted then return interruptedLabel or "INTERRUPTED" end
     if pull.reset then return "RESET" end
     return "WIPE"
+end
+
+local function PullDuration(pull)
+    if not pull.endedAt and pull.startedUptime then return math.max(0, GetTime() - pull.startedUptime) end
+    return pull.duration or 0
 end
 
 local function TrashCombatSeconds(session)
@@ -1177,7 +1680,7 @@ local function SessionStats(session)
     local kills, bossSeconds, killedBosses = 0, 0, {}
     for _, pull in ipairs(session.pulls or {}) do
         if pull.success then kills = kills + 1; killedBosses[BossKey(pull)] = true end
-        bossSeconds = bossSeconds + (pull.duration or 0)
+        bossSeconds = bossSeconds + PullDuration(pull)
     end
     local uniqueKills = 0
     for _ in pairs(killedBosses) do uniqueKills = uniqueKills + 1 end
@@ -1204,6 +1707,45 @@ local function DeathBreakdown(member)
     return total, boss, trash, other, member.firstDeaths or 0
 end
 
+local function DeadTimes(session, member, ended)
+    if not session.metricsStartedAt or (member.lastSeen and member.lastSeen < session.metricsStartedAt) then return end
+    local boss, trash, other = member.bossDeadSeconds or 0, member.trashDeadSeconds or 0, member.otherDeadSeconds or 0
+    if member.deadSince then
+        local running = math.max(0, ended - member.deadSince)
+        if member.deadKind == "boss" then boss = boss + running
+        elseif member.deadKind == "trash" then trash = trash + running
+        else other = other + running end
+    end
+    return boss + trash + other, boss, trash, other
+end
+
+local function FailedChecks(member)
+    return (member.rcDeclined or 0) + (member.rcNoReply or 0) + (member.rcOffline or 0)
+end
+
+local function ReadyDetail(member)
+    if (member.readyAttempts or 0) == 0 then return L("No ready checks observed for this player.") end
+    return L("Failed checks: %d/%d (declined %d, no reply %d, offline %d)",
+        FailedChecks(member), member.readyAttempts, member.rcDeclined or 0, member.rcNoReply or 0, member.rcOffline or 0)
+end
+
+local function DeadDetail(session, member, ended)
+    local total, boss, trash, other = DeadTimes(session, member, ended)
+    if not total then return L("Time dead: unavailable") end
+    return L("Time dead: %s (boss %s, trash %s, other %s)",
+        FormatDuration(total), FormatDuration(boss), FormatDuration(trash), FormatDuration(other))
+end
+
+local function Clock(seconds)
+    if not seconds then return "-" end
+    seconds = math.max(0, math.floor(seconds))
+    if seconds >= 3600 then
+        return string.format("%d:%02d:%02d", math.floor(seconds / 3600), math.floor(seconds / 60) % 60, seconds % 60)
+    end
+    return string.format("%d:%02d", math.floor(seconds / 60), seconds % 60)
+end
+I.SessionClock = Clock
+
 local function LootSource(entry)
     if entry.sourceType == "boss" then return entry.bossName or L("Unknown boss") end
     if entry.sourceType == "trash" then return L("Trash") end
@@ -1219,11 +1761,21 @@ local function LootTags(entry)
     return table.concat(tags, " / ")
 end
 
-local function LootCounts(session, playerKey)
-    local boss, bonusItems, bonusEmpty, trash = 0, 0, 0, 0
+local function GroupLoot(session)
+    local grouped = {}
     for _, entry in ipairs(session.loot or {}) do
-        if (not playerKey or entry.player == playerKey) and
-            (not entry.epicOnly or (entry.quality and entry.quality >= 4)) then
+        if not entry.epicOnly or (entry.quality and entry.quality >= 4) then
+            grouped[entry.player] = grouped[entry.player] or {}
+            grouped[entry.player][#grouped[entry.player] + 1] = entry
+        end
+    end
+    return grouped
+end
+
+local function LootCounts(loot)
+    local boss, bonusItems, bonusEmpty, trash = 0, 0, 0, 0
+    for _, entry in ipairs(loot or {}) do
+        if not entry.epicOnly or (entry.quality and entry.quality >= 4) then
             if entry.bonusResult == "none" then bonusEmpty = bonusEmpty + 1
             elseif entry.sourceType == "trash" then trash = trash + 1
             else boss = boss + 1 end
@@ -1255,6 +1807,19 @@ local function BuildReport(session)
         lines[#lines + 1] = L("%s | attendance %d%% | offline %s | trash idle %s%s | pulls %d | deaths %d (boss %d, trash %d, other %d, first %d)",
             member.name or member.fullName, attendance, FormatDuration(offline), FormatDuration(inactive), inactivePct and (" / " .. inactivePct .. "%") or " / -",
             member.pulls or 0, deaths, bossDeaths, trashDeaths, otherDeaths, firstDeaths)
+        if session.metricsStartedAt then
+            lines[#lines] = lines[#lines] .. " | " .. DeadDetail(session, member, ended) .. " | " .. ReadyDetail(member)
+        end
+        if (member.trashPacks or 0) > 0 then
+            lines[#lines] = lines[#lines] .. " | " .. L("Missed packs: %d/%d", member.trashMissed or 0, member.trashPacks)
+                .. " | " .. L("Direct: %d | Passive only: %d", member.trashDirect or 0, member.trashPassive or 0)
+        end
+        if (member.trashEligibleSeconds or 0) > 0 then
+            lines[#lines] = lines[#lines] .. " | " .. L("Eligible trash time: %s", FormatDuration(member.trashEligibleSeconds))
+            if member.trashLongestInactiveSeconds then
+                lines[#lines] = lines[#lines] .. " | " .. L("Longest trash idle: %s", FormatDuration(member.trashLongestInactiveSeconds))
+            end
+        end
     end
     lines[#lines + 1] = ""
     lines[#lines + 1] = L("BOSSES")
@@ -1262,11 +1827,12 @@ local function BuildReport(session)
     for index, pull in ipairs(session.pulls or {}) do
         local death = pull.firstDeath and L(" | first death %s @ %s", pull.firstDeath.name, FormatDuration(pull.firstDeath.at)) or ""
         local result = L(PullResult(pull))
-        lines[#lines + 1] = string.format("%d. %s | %s | %s%s", index, pull.name or "Unknown", result, FormatDuration(pull.duration or 0), death)
+        lines[#lines + 1] = string.format("%d. %s | %s | %s%s", index, pull.name or "Unknown", result, FormatDuration(PullDuration(pull)), death)
     end
     lines[#lines + 1] = ""
     lines[#lines + 1] = L("LOOT")
-    local bossLoot, bonusItems, bonusEmpty, trashLoot = LootCounts(session)
+    local bossLoot, bonusItems, bonusEmpty, trashLoot = LootCounts(session.loot)
+    local grouped = GroupLoot(session)
     lines[#lines + 1] = L("Boss items: %d | bonus items: %d | empty bonus rolls: %d | trash epics: %d",
         bossLoot, bonusItems, bonusEmpty, trashLoot)
     local lootMembers = {}
@@ -1274,12 +1840,7 @@ local function BuildReport(session)
     table.sort(lootMembers, function(a, b) return (a.member.name or a.key) < (b.member.name or b.key) end)
     for _, data in ipairs(lootMembers) do
         local key, member = data.key, data.member
-        local playerLoot = {}
-        for _, entry in ipairs(session.loot or {}) do
-            if entry.player == key and (not entry.epicOnly or (entry.quality and entry.quality >= 4)) then
-                playerLoot[#playerLoot + 1] = entry
-            end
-        end
+        local playerLoot = grouped[key] or {}
         table.sort(playerLoot, function(a, b) return (a.at or 0) == (b.at or 0) and (a.id or 0) < (b.id or 0) or (a.at or 0) < (b.at or 0) end)
         if #playerLoot > 0 then
             lines[#lines + 1] = member.name or key
@@ -1295,6 +1856,13 @@ local function BuildReport(session)
     end
     lines[#lines + 1] = ""
     local settings = ARC:GetTrashSettings(session)
+    if session.skipShortPacks then
+        lines[#lines + 1] = L("Packs below %ds excluded from idle and missed counts.", settings.joinGrace)
+        if session.sharedActivity then lines[#lines + 1] = L("Includes observations from other ARC clients.") end
+    end
+    if session.metricsStartedAt and session.metricsStartedAt > session.startedAt then
+        lines[#lines + 1] = L("Death time and failed checks tracked since %s.", DisplayTime(session.metricsStartedAt))
+    end
     lines[#lines + 1] = L("Trash idle: %ds to join, %ds between personal actions, %ds recovery after revival. Pet-only activity never credits its owner.",
         settings.joinGrace, settings.activeGap, settings.reviveGrace)
     return table.concat(lines, "\n")
@@ -1305,12 +1873,14 @@ function ARC:GetSessionReportText(session)
 end
 
 local PLAYER_COLUMNS = {
-    { key="name", label="Player", x=0, width=175 },
-    { key="attendance", label="Attendance", x=175, width=90 },
-    { key="offline", label="Offline", x=265, width=85 },
-    { key="inactivePct", label="Trash idle", x=350, width=145 },
-    { key="pulls", label="Pulls", x=495, width=65 },
-    { key="deaths", label="Deaths", x=560, width=85 },
+    { key="name", label="Player", x=0, width=112 },
+    { key="attendance", label="Attendance", x=112, width=80 },
+    { key="offline", label="Offline", x=192, width=66 },
+    { key="inactivePct", label="Trash idle", x=258, width=124 },
+    { key="missed", label="Missed", x=382, width=72 },
+    { key="pulls", label="Pulls", x=454, width=48 },
+    { key="deaths", label="Deaths", x=502, width=83 },
+    { key="failed", label="RC fails", x=585, width=60 },
 }
 
 local BOSS_COLUMNS = {
@@ -1321,7 +1891,7 @@ local BOSS_COLUMNS = {
 
 local LOOT_COLUMNS = {
     { label="Player", x=0, width=245 }, { label="Boss items", x=245, width=90 },
-    { label="Bonus items", x=335, width=100 }, { label="Empty rolls", x=435, width=110 },
+    { label="Of which bonus", x=335, width=100 }, { label="Empty rolls", x=435, width=110 },
     { label="Trash epics", x=545, width=100 },
 }
 
@@ -1389,9 +1959,32 @@ local function EnsurePlayerRow(frame, index)
     row.bg:SetAllPoints()
     row.bg:SetTexture(1, 1, 1, index % 2 == 0 and 0.045 or 0.02)
     CreateCells(row, PLAYER_COLUMNS)
+    local idleHover = CreateFrame("Frame", nil, row)
+    idleHover:SetPoint("TOPLEFT", row, "TOPLEFT", PLAYER_COLUMNS[4].x, 0)
+    idleHover:SetSize(PLAYER_COLUMNS[4].width + PLAYER_COLUMNS[5].width, 23)
+    idleHover:EnableMouse(true)
+    idleHover:SetScript("OnEnter", function(self)
+        local member = row.member
+        if not member then return end
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:ClearLines()
+        GameTooltip:AddLine(member.name or member.fullName or L("Player"), 1, 1, 1)
+        GameTooltip:AddLine(L("Eligible trash time: %s", FormatDuration(member.trashEligibleSeconds or 0)), 0.9, 0.9, 0.9)
+        GameTooltip:AddLine(L("Longest trash idle: %s", FormatDuration(member.trashLongestInactiveSeconds or 0)), 0.8, 0.8, 0.8)
+        if (member.trashPacks or 0) > 0 then
+            GameTooltip:AddLine(L("Missed packs: %d/%d", member.trashMissed or 0, member.trashPacks), 1, 0.82, 0.25)
+            GameTooltip:AddLine(L("Direct: %d | Passive only: %d", member.trashDirect or 0, member.trashPassive or 0), 0.9, 0.9, 0.9)
+        else
+            GameTooltip:AddLine(L("No eligible packs recorded."), 0.8, 0.8, 0.8)
+        end
+        GameTooltip:AddLine(L("Only full packs with at least %ds to participate.", row.joinGrace), 0.8, 0.8, 0.8)
+        GameTooltip:Show()
+    end)
+    idleHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    row.idleHover = idleHover
     local deathHover = CreateFrame("Frame", nil, row)
-    deathHover:SetPoint("TOPLEFT", row, "TOPLEFT", 560, 0)
-    deathHover:SetSize(85, 23)
+    deathHover:SetPoint("TOPLEFT", row, "TOPLEFT", PLAYER_COLUMNS[7].x, 0)
+    deathHover:SetSize(PLAYER_COLUMNS[7].width, 23)
     deathHover:EnableMouse(true)
     deathHover:SetScript("OnEnter", function(self)
         local member = self.owner.member
@@ -1405,23 +1998,61 @@ local function EnsurePlayerRow(frame, index)
         GameTooltip:AddLine(L("Trash: %d", trashDeaths), 0.85, 0.85, 0.85)
         GameTooltip:AddLine(L("Other / unknown: %d", otherDeaths), 0.85, 0.85, 0.85)
         GameTooltip:AddLine(L("First deaths: %d", firstDeaths), 0.85, 0.85, 0.85)
-        GameTooltip:AddLine(L("Longest trash idle: %s", FormatDuration(member.trashLongestInactiveSeconds or 0)), 0.8, 0.8, 0.8)
+        GameTooltip:AddLine(DeadDetail(row.session, member, row.session.endedAt or WallTime()), 0.9, 0.9, 0.9)
+        GameTooltip:AddLine(L("Includes ghost time until revival. Offline time is separate."), 0.75, 0.75, 0.75)
         GameTooltip:Show()
     end)
     deathHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
     deathHover.owner = row
     row.deathHover = deathHover
+    local readyHover = CreateFrame("Frame", nil, row)
+    readyHover:SetPoint("TOPLEFT", row, "TOPLEFT", PLAYER_COLUMNS[8].x, 0)
+    readyHover:SetSize(PLAYER_COLUMNS[8].width, 23)
+    readyHover:EnableMouse(true)
+    readyHover:SetScript("OnEnter", function(self)
+        if not row.member then return end
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:ClearLines()
+        GameTooltip:AddLine(row.member.name or L("Player"), 1, 1, 1)
+        GameTooltip:AddLine(ReadyDetail(row.member), 0.9, 0.9, 0.9)
+        GameTooltip:Show()
+    end)
+    readyHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    row.readyHover = readyHover
     frame.playerRows[index] = row
     return row
 end
 
 local function PlayerValues(session, member, ended)
     local _, attendance, offline, inactive, inactivePct = MemberMetrics(session, member, ended)
+    local deaths, boss, trash, other, first = DeathBreakdown(member)
+    local dead, deadBoss, deadTrash, deadOther = DeadTimes(session, member, ended)
     return {
         name = member.name or member.fullName or "?", attendance = attendance,
         offline = offline, inactive = inactive, inactivePct = inactivePct or -1,
-        pulls = member.pulls or 0, deaths = member.deaths or 0,
+        missed = (member.trashPacks or 0) > 0 and (member.trashMissed or 0) or -1,
+        pulls = member.pulls or 0, deaths = deaths, boss = boss, trash = trash, other = other, first = first,
+        dead = dead, deadBoss = deadBoss, deadTrash = deadTrash, deadOther = deadOther,
+        failed = (member.readyAttempts or 0) > 0 and FailedChecks(member) or -1,
     }
+end
+
+-- The Players tab and chat preview share the same sort, snapshot and totals.
+function ARC:GetSessionPlayerRows(session, sortKey, descending)
+    sortKey = sortKey or "name"
+    local ended = session.endedAt or WallTime()
+    local rows = {}
+    for key, member in pairs(session.members or {}) do
+        rows[#rows + 1] = { key=key, member=member, values=PlayerValues(session, member, ended) }
+    end
+    table.sort(rows, function(a, b)
+        local av, bv = a.values[sortKey], b.values[sortKey]
+        if av == bv and a.values.name == b.values.name then return a.key < b.key end
+        if av == bv then return a.values.name < b.values.name end
+        if descending then return av > bv end
+        return av < bv
+    end)
+    return rows
 end
 
 local function RenderPlayers(frame, session)
@@ -1429,23 +2060,16 @@ local function RenderPlayers(frame, session)
     header:ClearAllPoints()
     header:SetPoint("TOPLEFT", 0, 0)
     header:Show()
-    local ended = session.endedAt or WallTime()
-    local rows = {}
-    for _, member in pairs(session.members or {}) do rows[#rows + 1] = { member=member, values=PlayerValues(session, member, ended) } end
     local sortKey, descending = frame.playerSort or "name", frame.playerSortDesc
+    local rows = ARC:GetSessionPlayerRows(session, sortKey, descending)
     for index, button in ipairs(header.buttons or {}) do
         local column = PLAYER_COLUMNS[index]
         button.label:SetText(L(column.label) .. (column.key == sortKey and (descending and " v" or " ^") or ""))
     end
-    table.sort(rows, function(a, b)
-        local av, bv = a.values[sortKey], b.values[sortKey]
-        if av == bv then return a.values.name < b.values.name end
-        if descending then return av > bv end
-        return av < bv
-    end)
     for index, data in ipairs(rows) do
         local row = EnsurePlayerRow(frame, index)
-        row.member = data.member
+        row.member, row.session = data.member, session
+        row.joinGrace = ARC:GetTrashSettings(session).joinGrace
         row:ClearAllPoints()
         row:SetPoint("TOPLEFT", 0, -(index * 23 + 1))
         local v, classColor = data.values, data.member.class and RAID_CLASS_COLORS and RAID_CLASS_COLORS[data.member.class]
@@ -1461,8 +2085,16 @@ local function RenderPlayers(frame, session)
         else
             SetCell(row.cells[4], FormatDuration(v.inactive) .. "  " .. v.inactivePct .. "%", 1, 0.2, 0.2)
         end
-        SetCell(row.cells[5], tostring(v.pulls))
-        SetCell(row.cells[6], tostring(v.deaths))
+        if v.missed < 0 then SetCell(row.cells[5], "-")
+        else
+            local highlight = data.member.trashPacks >= 3 and v.missed > 0
+            SetCell(row.cells[5], v.missed .. "/" .. data.member.trashPacks, 1,
+                highlight and 0.75 or 1, highlight and 0.25 or 1)
+        end
+        SetCell(row.cells[6], tostring(v.pulls))
+        SetCell(row.cells[7], tostring(v.deaths) .. (v.dead and ("  " .. Clock(v.dead)) or ""))
+        SetCell(row.cells[8], v.failed < 0 and "-" or (v.failed .. "/" .. data.member.readyAttempts),
+            v.failed > 0 and 1 or 0.9, v.failed > 0 and 0.7 or 0.9, v.failed > 0 and 0.3 or 0.9)
         row:Show()
     end
     for index = #rows + 1, #(frame.playerRows or {}) do frame.playerRows[index]:Hide() end
@@ -1479,7 +2111,7 @@ local function AggregateBosses(session)
             bosses[key], order[#order + 1] = boss, key
         end
         boss.attempts = boss.attempts + 1
-        boss.duration = boss.duration + (pull.duration or 0)
+        boss.duration = boss.duration + PullDuration(pull)
         if pull.success then boss.kills = boss.kills + 1 end
         if pull.firstDeath and pull.firstDeath.name then
             boss.firstDeaths[pull.firstDeath.name] = (boss.firstDeaths[pull.firstDeath.name] or 0) + 1
@@ -1513,7 +2145,8 @@ local function EnsureBossRow(frame, index)
     CreateCells(row, BOSS_COLUMNS)
     row:SetScript("OnClick", function(self)
         if not self.bossKey then return end
-        frame.expandedBoss = frame.expandedBoss == self.bossKey and nil or self.bossKey
+        if frame.expandedBoss == self.bossKey then frame.expandedBoss = nil
+        else frame.expandedBoss = self.bossKey end
         ARC:RefreshSessionReport()
     end)
     frame.bossRows[index] = row
@@ -1550,7 +2183,7 @@ local function RenderBosses(frame, session)
                 SetCell(detail.cells[1], "    #" .. attempt)
                 SetCell(detail.cells[2], "")
                 SetCell(detail.cells[3], L(PullResult(pull, "STOPPED")))
-                SetCell(detail.cells[4], FormatDuration(pull.duration or 0))
+                SetCell(detail.cells[4], FormatDuration(PullDuration(pull)))
                 local death = pull.firstDeath and (pull.firstDeath.name .. " @ " .. FormatDuration(pull.firstDeath.at)) or "-"
                 SetCell(detail.cells[5], death)
                 detail:Show()
@@ -1607,7 +2240,8 @@ local function EnsureLootRow(frame, index)
     end)
     row:SetScript("OnClick", function(self)
         if not self.playerKey then return end
-        frame.expandedLootPlayer = frame.expandedLootPlayer == self.playerKey and nil or self.playerKey
+        if frame.expandedLootPlayer == self.playerKey then frame.expandedLootPlayer = nil
+        else frame.expandedLootPlayer = self.playerKey end
         ARC:RefreshSessionReport()
     end)
     frame.lootRows[index] = row
@@ -1642,18 +2276,11 @@ local function LootItemColor(entry)
 end
 
 local function RenderLoot(frame, session)
-    ARC:ResolveSessionLoot(session)
     local header = EnsureHeader(frame, "loot", LOOT_COLUMNS)
     header:ClearAllPoints()
     header:SetPoint("TOPLEFT", 0, 0)
     header:Show()
-    local grouped = {}
-    for _, entry in ipairs(session.loot or {}) do
-        if not entry.epicOnly or (entry.quality and entry.quality >= 4) then
-            grouped[entry.player] = grouped[entry.player] or {}
-            grouped[entry.player][#grouped[entry.player] + 1] = entry
-        end
-    end
+    local grouped = GroupLoot(session)
     local members = {}
     for key, member in pairs(session.members or {}) do members[#members + 1] = { key=key, member=member } end
     table.sort(members, function(a, b) return (a.member.name or a.key) < (b.member.name or b.key) end)
@@ -1675,7 +2302,7 @@ local function RenderLoot(frame, session)
         SetCell(row.cells[1], (frame.expandedLootPlayer == data.key and "- " or "+ ") ..
             (data.member.name or data.key), classColor and classColor.r or 1,
             classColor and classColor.g or 1, classColor and classColor.b or 1)
-        local boss, bonusItems, bonusEmpty, trash = LootCounts(session, data.key)
+        local boss, bonusItems, bonusEmpty, trash = LootCounts(playerLoot)
         SetCell(row.cells[2], tostring(boss))
         SetCell(row.cells[3], tostring(bonusItems))
         SetCell(row.cells[4], tostring(bonusEmpty))
@@ -1799,8 +2426,7 @@ local function BuildSessionFrame()
     frame.toggle:SetPoint("BOTTOMLEFT", 18, 18)
     frame.toggle:SetScript("OnClick", function()
         if ARC:IsSessionActive() then ARC:EndRaidSession() else ARC:StartRaidSession() end
-        frame.historyOffset = 0
-        ARC:RefreshSessionReport()
+        ARC:RefreshSessionReport(ARC:GetReportSession(0))
     end)
     frame.select = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
     frame.select:SetSize(150, 22)
@@ -1813,15 +2439,15 @@ local function BuildSessionFrame()
     frame.previous:SetText(L("Previous"))
     frame.previous:SetScript("OnClick", function()
         local nextOffset = (frame.historyOffset or 0) + 1
-        if ARC:GetReportSession(nextOffset) then frame.historyOffset = nextOffset; ARC:RefreshSessionReport() end
+        local older = ARC:GetReportSession(nextOffset)
+        if older then ARC:RefreshSessionReport(older) end
     end)
     frame.next = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
     frame.next:SetSize(62, 22)
     frame.next:SetPoint("LEFT", frame.previous, "RIGHT", 8, 0)
     frame.next:SetText(L("Next"))
     frame.next:SetScript("OnClick", function()
-        frame.historyOffset = math.max(0, (frame.historyOffset or 0) - 1)
-        ARC:RefreshSessionReport()
+        ARC:RefreshSessionReport(ARC:GetReportSession(math.max(0, (frame.historyOffset or 0) - 1)))
     end)
     frame.refresh = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
     frame.refresh:SetSize(70, 22)
@@ -1833,13 +2459,23 @@ local function BuildSessionFrame()
     frame.delete:SetPoint("LEFT", frame.refresh, "RIGHT", 8, 0)
     frame.delete:SetText(L("Delete Report"))
     frame.delete:SetScript("OnClick", function()
-        ARC:RequestDeleteRaidSession(ARC:GetReportSession(frame.historyOffset))
+        ARC:RequestDeleteRaidSession(frame.selectedSession)
     end)
     frame.scroll = scroll
     frame.scrolls = { frame.playersScroll, frame.bossesScroll, frame.lootScroll, scroll }
     frame.buttons = { frame.toggle, frame.select, frame.previous, frame.next, frame.refresh, frame.delete,
         playersTab, bossesTab, lootTab, exportTab }
+    if ARC.CreateSessionChat then
+        local chatTab = AddTab("chat", "Chat", exportTab, 6)
+        frame.buttons[#frame.buttons+1] = chatTab
+        ARC:CreateSessionChat(frame)
+    end
     frame.historyOffset = 0
+    frame:HookScript("OnHide", function()
+        ARC.pendingDeleteSession = nil
+        if frame.chat then frame.chat:Hide() end
+        if StaticPopup_Hide then StaticPopup_Hide("ARC_DELETE_SESSION_REPORT") end
+    end)
     if ARC.RegisterLocaleRefresh then ARC:RegisterLocaleRefresh(frame, function()
         title:SetText(L("ARC - Raid Session Report"))
         frame.select:SetText(L("Select All for Copy"))
@@ -1867,6 +2503,12 @@ local function SkinSessionFrame(frame)
         if S and S.HandleButton then pcall(S.HandleButton, S, button) end
     end
     if S and S.HandleCloseButton then pcall(S.HandleCloseButton, S, frame.closeButton) end
+    if frame.chat and S then
+        if S.HandleEditBox then pcall(S.HandleEditBox, S, frame.chat.recipient) end
+        if S.HandleCheckBox then
+            for _, check in pairs(frame.chat.checks) do pcall(S.HandleCheckBox, S, check) end
+        end
+    end
     if S and S.HandleScrollBar then
         for _, scroll in ipairs(frame.scrolls or {}) do
             local bar = scroll:GetName() and _G[scroll:GetName() .. "ScrollBar"]
@@ -1877,13 +2519,11 @@ end
 
 function ARC:TrySkinSessionUI()
     if self.sessionFrame then SkinSessionFrame(self.sessionFrame) end
+    if self.sharedReportFrame then SkinSessionFrame(self.sharedReportFrame) end
 end
 
-function ARC:RefreshSessionReport(session)
-    local frame = self.sessionFrame
-    if not frame then return end
-    local selected = session or self:GetReportSession(frame.historyOffset)
-    local reportText = self:GetSessionReportText(selected)
+local function RenderExport(frame, selected)
+    local reportText = ARC:GetSessionReportText(selected)
     frame.text:SetText(reportText)
     frame.text:SetCursorPosition(0)
     local measuredHeight = 0
@@ -1895,19 +2535,52 @@ function ARC:RefreshSessionReport(session)
         end
     end
     frame.text:SetHeight(math.max(450, measuredHeight + 20))
+end
+
+function ARC:RefreshSessionReport(session, automatic, lootChanged)
+    local frame = self.sessionFrame
+    if not frame or not frame:IsShown() then return end
+    if lootChanged then
+        frame.lootDirty = true
+        return -- coalesce awards in the tracker tick
+    end
+    local tab = frame.activeTab or "players"
+    local selected = session or frame.selectedSession
+    local position, total = ReportPosition(selected)
+    if position == 0 then
+        selected = self:GetReportSession(frame.historyOffset) or self:GetReportSession(0)
+        position, total = ReportPosition(selected)
+    end
+    frame.historyOffset = math.max(0, position - 1)
+    local changed = frame.selectedSession ~= selected
+    if changed then
+        self.pendingDeleteSession = nil
+        if StaticPopup_Hide then StaticPopup_Hide("ARC_DELETE_SESSION_REPORT") end
+        frame.selectedSession, frame.expandedBoss, frame.expandedLootPlayer = selected, nil, nil
+        for _, scroll in ipairs(frame.scrolls) do scroll:SetVerticalScroll(0) end
+    end
+    local justEnded = selected and selected.endedAt and frame.wasActive
+    if tab == "export" and (changed or not automatic or
+        (justEnded and not (frame.text.HasFocus and frame.text:HasFocus()))) then
+        RenderExport(frame, selected)
+    end
+    frame.wasActive = selected and not selected.endedAt
     if selected then
         local ended = selected.endedAt or WallTime()
         local _, uniqueKills, bossSeconds = SessionStats(selected)
-        local position, total = ReportPosition(selected)
         local status = L(selected.endedAt and "FINISHED" or "ACTIVE")
         frame.summary:SetText(L("Session %d / %d  |  %s  |  Difficulty %s  |  %s\n%s - %s  |  Duration %s\nBosses %d  |  Pulls %d  |  Ready checks %d  |  Boss %s  |  Trash %s",
             position, total, selected.instance or L("Unknown"), selected.difficulty or "?", status,
             DisplayTime(selected.startedAt), selected.endedAt and DisplayTime(selected.endedAt) or L("now"),
             FormatDuration(ended - (selected.startedAt or ended)), uniqueKills, #(selected.pulls or {}),
             ReadyCheckCount(selected), FormatDuration(bossSeconds), FormatDuration(TrashCombatSeconds(selected))))
-        RenderPlayers(frame, selected)
-        RenderBosses(frame, selected)
-        RenderLoot(frame, selected)
+        if tab == "players" then RenderPlayers(frame, selected)
+        elseif tab == "bosses" then RenderBosses(frame, selected)
+        elseif tab == "loot" and (changed or not automatic or frame.lootDirty) then
+            if changed or not automatic then self:ResolveSessionLoot(selected) end
+            RenderLoot(frame, selected)
+            frame.lootDirty = nil
+        end
     else
         frame.summary:SetText(L("No raid session recorded yet."))
         if frame.playersHeader then frame.playersHeader:Hide() end
@@ -1917,12 +2590,15 @@ function ARC:RefreshSessionReport(session)
         for _, row in ipairs(frame.bossRows or {}) do row:Hide() end
         for _, row in ipairs(frame.lootRows or {}) do row:Hide() end
     end
-    local tab = frame.activeTab or "players"
     I.SetFrameShown(frame.playersScroll, tab == "players")
     I.SetFrameShown(frame.bossesScroll, tab == "bosses")
     I.SetFrameShown(frame.lootScroll, tab == "loot")
     I.SetFrameShown(frame.scroll, tab == "export")
     I.SetFrameShown(frame.select, tab == "export")
+    if frame.chat then
+        I.SetFrameShown(frame.chat, tab == "chat")
+        if tab == "chat" then frame.chat:Refresh(selected, automatic and not changed) end
+    end
     I.SetFrameShown(frame.delete, selected and selected ~= self.activeSession)
     for key, button in pairs(frame.tabs or {}) do
         if key == tab then button:Disable() else button:Enable() end
@@ -1936,32 +2612,44 @@ end
 function ARC:ShowSessionReport()
     if not self.sessionFrame then self.sessionFrame = BuildSessionFrame() end
     SkinSessionFrame(self.sessionFrame)
-    self:RefreshSessionReport()
     self.sessionFrame:Show()
+    self:RefreshSessionReport(self:GetReportSession(self.sessionFrame.historyOffset))
 end
 
 local tracker = CreateFrame("Frame", "ARCSessionEventFrame")
 for _, event in ipairs({ "PLAYER_ENTERING_WORLD", "ZONE_CHANGED_NEW_AREA", "GROUP_ROSTER_UPDATE", "PLAYER_FLAGS_CHANGED",
-    "UNIT_HEALTH", "UNIT_FLAGS", "UNIT_PET", "PLAYER_ALIVE", "PLAYER_UNGHOST",
+    "UNIT_HEALTH", "UNIT_FLAGS", "UNIT_PET", "PLAYER_ALIVE", "PLAYER_UNGHOST", "PLAYER_LOGOUT",
     "ENCOUNTER_START", "ENCOUNTER_END", "COMBAT_LOG_EVENT_UNFILTERED", "CHAT_MSG_LOOT" }) do
     tracker:RegisterEvent(event)
 end
 -- These are native MoP events, but a protected registration keeps unusual
 -- private-server client forks from preventing the entire session module load.
-for _, event in ipairs({ "BONUS_ROLL_STARTED", "BONUS_ROLL_RESULT", "BONUS_ROLL_FAILED" }) do
+for _, event in ipairs({ "BONUS_ROLL_STARTED", "BONUS_ROLL_RESULT", "BONUS_ROLL_FAILED", "UNIT_CONNECTION" }) do
     pcall(tracker.RegisterEvent, tracker, event)
 end
 tracker:SetScript("OnEvent", function(_, event, ...)
-    if event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
+    if event == "PLAYER_LOGOUT" then
+        -- Mark the final observed second before /reload or logout. Do not
+        -- extend attendance beyond an already observed instance departure.
+        local session = ARC.activeSession
+        if not session or (session.automatic and ARC.autoOutsideSince) then return end
+        local now = WallTime()
+        session.lastUpdatedAt = now
+        for _, member in pairs(session.members) do
+            if member.presentSince then member.lastSeen = now end
+        end
+    elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
         ARC:UpdateAutoSession()
         ARC:UpdateSessionRoster()
-    elseif event == "GROUP_ROSTER_UPDATE" or event == "PLAYER_FLAGS_CHANGED" or event == "UNIT_PET" then
+    elseif event == "GROUP_ROSTER_UPDATE" or event == "PLAYER_FLAGS_CHANGED" or event == "UNIT_PET" or event == "UNIT_CONNECTION" then
         ARC:UpdateSessionRoster()
         ARC:UpdateAutoSession()
     elseif event == "UNIT_HEALTH" or event == "UNIT_FLAGS" then
+        if not ARC.activeSession then return end
         local unit = ...
-        local fullName = unit and UnitExists(unit) and I.GetUnitIdentity(unit)
-        if fullName and ARC.activeSession and ARC.activeSession.members[fullName] then ObserveMember(unit, fullName, GetTime()) end
+        local guid = unit and UnitGUID(unit)
+        local fullName = guid and ARC.sessionByGUID and ARC.sessionByGUID[guid]
+        if fullName then ObserveMember(unit, fullName, GetTime()) end
     elseif event == "PLAYER_ALIVE" or event == "PLAYER_UNGHOST" then
         ARC:UpdateSessionRoster()
         ARC:UpdateAutoSession()
@@ -1986,11 +2674,15 @@ tracker:SetScript("OnUpdate", function(_, elapsed)
     tracker.rosterElapsed = (tracker.rosterElapsed or 0) + elapsed
     if tracker.elapsed >= 1 then
         tracker.elapsed = 0
-        if ARC.activeSession then ARC.activeSession.lastUpdatedAt = WallTime() end
         ARC:CheckRestoredEncounter()
         ARC:TickTrashInactivity()
         ARC:UpdateAutoSession()
+        if ARC.activeSession then ARC.activeSession.lastUpdatedAt = WallTime() end
         ARC:ResolveSessionLoot()
+        local frame = ARC.sessionFrame
+        if frame and frame:IsShown() and frame.selectedSession and frame.selectedSession == ARC.activeSession then
+            ARC:RefreshSessionReport(nil, true)
+        end
     end
     if tracker.rosterElapsed >= 5 then
         tracker.rosterElapsed = 0

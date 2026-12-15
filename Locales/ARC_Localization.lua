@@ -65,6 +65,16 @@ function ARC:LocalizeDiagnostic(text)
         end
         return table.concat(lines, "\n")
     end
+    -- Match complete diagnostics before splitting a list. A semicolon can
+    -- also be part of a translated sentence or a parenthesized item rule.
+    local exact = self:Text(text)
+    if exact ~= text then return exact end
+    local uses = text:match("^Healthstone: (.+) remaining use%(s%), reported by ARC; cooldown not checked$")
+    if uses then return self:Text("Healthstone: %s remaining use(s), reported by ARC; cooldown not checked", uses) end
+    local armor, expected = text:match("^Wrong armor type %(([^;]+); expected ([^%)]+)%)$")
+    if armor then return self:Text("Wrong armor type (%s; expected %s)", self:Text(armor), self:Text(expected)) end
+    local primary = text:match("^wrong primary stat; expected (%u+)$")
+    if primary then return self:Text("Wrong primary stat (expected %s)", primary) end
     if text:find("; ", 1, true) then
         local parts = {}
         for part in text:gmatch("[^;]+") do
@@ -72,8 +82,6 @@ function ARC:LocalizeDiagnostic(text)
         end
         return table.concat(parts, "; ")
     end
-    local exact = self:Text(text)
-    if exact ~= text then return exact end
     local number = text:match("^Below (%d+) iLvl$")
     if number then return self:Text("Below %d iLvl", tonumber(number)) end
     number = text:match("^(%d+) missing gem%(s%)$")
@@ -110,8 +118,6 @@ function ARC:LocalizeDiagnostic(text)
     if index then return self:Text("Gem %d - %s", tonumber(index), name) end
     value = text:match("^Enchant %- (.+)$")
     if value then return self:Text("Enchant - %s", value) end
-    value = text:match("^Healthstone: (.+) remaining use%(s%), reported by ARC; cooldown not checked$")
-    if value then return self:Text("Healthstone: %s remaining use(s), reported by ARC; cooldown not checked", value) end
     local left, right = text:match("^([^:]+): (.+)$")
     if left then return self:Text(left) .. ": " .. self:LocalizeDiagnostic(right) end
     return text

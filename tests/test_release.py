@@ -26,7 +26,7 @@ class ReleaseTests(unittest.TestCase):
         self.write("UI/ARC_PlayerCheck.lua", "-- detail\n")
         self.write("ARC.lua", "-- events\n")
         self.write("README.md", "Current version: **2.3.4**\n")
-        self.write("changelog.txt", "v2.3.4 CHANGES\n  - Current change\n\nv2.3.3 CHANGES\n  - Old change\n")
+        self.write("changelog.txt", "v2.3.4 CHANGES\n  - Current change\n  - Another change\n    with a continuation\n\nv2.3.3 CHANGES\n  - Old change\n")
         self.write("LICENSE", "MIT\n")
 
     def write(self, name, text):
@@ -50,7 +50,7 @@ class ReleaseTests(unittest.TestCase):
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         self.assertEqual(archive.with_suffix(".zip.sha256").read_text(), f"{digest}  ARC-2.3.4.zip\n")
         notes = (self.output / "release-notes.md").read_text(encoding="utf-8")
-        self.assertIn("Current change", notes)
+        self.assertIn("\n- Current change\n- Another change\n  with a continuation\n", notes)
         self.assertNotIn("Old change", notes)
         self.assertIn("restart WoW", notes)
 
@@ -90,7 +90,10 @@ class ReleaseTests(unittest.TestCase):
     def test_current_repo_package_is_minimal(self):
         version, names, _ = manifest(ROOT)
         archive = package(ROOT, self.output, "v" + version)
-        self.assertEqual(len(names), 14)  # 11 runtime Lua modules + TOC + changelog + license
+        self.assertEqual(len(names), 17)  # 14 runtime Lua modules + TOC + changelog + license
+        self.assertIn("UI/ARC_SessionChat.lua", names)
+        self.assertIn("Core/ARC_Report.lua", names)
+        self.assertIn("UI/ARC_SharedReport.lua", names)
         with zipfile.ZipFile(archive) as opened:
             self.assertNotIn("ARC/README.md", opened.namelist())
             self.assertFalse(any("/docs/" in name or "/tests/" in name for name in opened.namelist()))

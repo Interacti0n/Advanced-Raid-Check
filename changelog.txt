@@ -1,3 +1,26 @@
+v1.11.0 CHANGES
+  - Share selected session stats in chat. ARC users can click one link to
+    open a sortable table. Other players see compact text, numbered if needed.
+    Preview the messages and destination before sending or stop mid-report.
+  - Track time dead through ghost runbacks, split by boss, trash or other.
+    Count declined, unanswered and offline ready checks per player.
+  - Start scoring trash packs at 5 seconds by default. Shorter fights stay
+    in raid combat time but do not change personal idle percentages or Missed.
+  - Add a sortable Missed column, direct and passive-only activity counts,
+    eligible time and longest idle gap to session reports.
+  - Share observations of the same pack between ARC clients to fill combat
+    log gaps, including actions by players without ARC.
+  - Exclude recovery time, gaps between packs and time outside the instance.
+    Ignore evades, unrelated self-casts and passive shield procs as actions.
+  - Recognize Warlock Dark Intent for Stamina and hide outdated buff details.
+    A confirmed raid setup mismatch now blocks READY TO PULL.
+  - Recheck gear after item level, spec or profession changes. Use spec role
+    for gear rules and handle incomplete inspect and ARC reports safely.
+  - Keep the selected report stable, recover interrupted boss attempts and
+    prevent stale sessions from inflating attendance after a long absence.
+  - Reduce roster redraws, background inspections and hidden report work.
+    Improve Slovak and Czech translations and simplify release notes.
+
 v1.10.1 CHANGES
   - Organized addon files into Core, UI and Locales folders without changing
     gameplay behavior, saved settings or communication identifiers.

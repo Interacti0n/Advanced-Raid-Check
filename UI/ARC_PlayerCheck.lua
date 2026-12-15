@@ -181,11 +181,11 @@ local function RenderDetail(frame)
     frame.status:SetText(D(frame.message or "Waiting for inspect data..."))
     local gear = entry.gear
     local complete = gear and gear.scanned
-    local name = entry.fullName .. (entry.online == false and " (off)" or entry.dead and " (dead)" or "")
+    local name = (entry.fullName or L("Loading name...")) .. (entry.online == false and L(" (off)") or entry.dead and L(" (dead)") or "")
     AddSection(frame, L("PLAYER"))
     AddLine(frame, "Name", name)
     AddLine(frame, "Class / level", (entry.className or L("Unknown")) .. " / " .. (entry.level or "?"))
-    AddLine(frame, "Spec / role", (entry.specName or L("Unavailable")) .. " / " .. L(ROLE_NAMES[entry.role] or "Unknown"))
+    AddLine(frame, "Spec / role", (entry.specName or L("Unavailable")) .. " / " .. L(ROLE_NAMES[entry.specRole or entry.role] or "Unknown"))
     if entry.guild then AddLine(frame, "Guild", entry.guild) end
     if entry.professionsKnown and type(entry.professions) == "table" then
         local names = {}
@@ -346,7 +346,7 @@ function ARC:ShowPlayerCheck(unit, expectedGUID)
     local fullName, name = I.GetUnitIdentity(unit)
     local className, class = UnitClass(unit)
     local entry = { guid = guid, unit = unit, name = name, fullName = fullName, className = className, class = class,
-        level = UnitLevel(unit), online = not UnitIsConnected or UnitIsConnected(unit),
+        level = UnitLevel(unit), online = I.IsOnline(unit),
         dead = UnitIsDeadOrGhost and UnitIsDeadOrGhost(unit), guild = GetGuildInfo and GetGuildInfo(unit) }
     if entry.online and (not UnitIsVisible or UnitIsVisible(unit)) then entry.buffs = I.ScanUnitBuffs(unit) end
     if isSelf and self.RefreshRoster then self:RefreshRoster() end
@@ -355,7 +355,7 @@ function ARC:ShowPlayerCheck(unit, expectedGUID)
         (peer.lastComm and GetTime() - peer.lastComm < 120 and peer.unit and UnitGUID(peer.unit) == guid)) then
         entry.hasARC, entry.arcVersion, entry.durPct, entry.durWorst = true, peer.arcVersion, peer.durPct, peer.durWorst
         entry.specID, entry.specName, entry.specIcon = peer.specID, peer.specName, peer.specIcon
-        entry.role = peer.role
+        entry.role, entry.specRole = peer.role, peer.specRole
         entry.weaponBuffs, entry.weaponBuffAt = peer.weaponBuffs, peer.weaponBuffAt
         entry.preparation, entry.sacrifice = peer.preparation, peer.sacrifice
         entry.professions, entry.professionsKnown, entry.professionSource, entry.professionAt =
@@ -400,13 +400,20 @@ function ARC:ShowPlayerCheck(unit, expectedGUID)
     RenderDetail(f)
 end
 
-function ARC:UpdatePlayerCheck()
+function ARC:UpdatePlayerCheck(statusOnly)
     local f = self.playerCheckFrame
     if not f or not f:IsShown() or not f.entry then return end
+    if not f.entry.fullName then
+        local unit = ResolveUnit(f.entry)
+        if unit then
+            f.entry.fullName, f.entry.name = I.GetUnitIdentity(unit)
+            if f.entry.fullName then statusOnly = false end
+        end
+    end
     if f.capturedAt then
         local unit = ResolveUnit(f.entry)
         local available = unit ~= nil
-        if available and CanInspect then
+        if available and CanInspect and not UnitIsUnit(unit, "player") then
             local ok, result = pcall(CanInspect, unit)
             available = ok and result
         end
@@ -419,7 +426,8 @@ function ARC:UpdatePlayerCheck()
         local request = self.inspectRequest
         f.message = L(request and request.ready and "Inspect received; waiting for complete item data..." or "Waiting for inspect response...")
     end
-    RenderDetail(f)
+    if statusOnly then f.status:SetText(D(f.message or "Waiting for inspect data..."))
+    else RenderDetail(f) end
 end
 
 local function IsPlayerUnit(unit)

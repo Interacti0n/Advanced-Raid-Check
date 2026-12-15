@@ -670,7 +670,8 @@ local function ScanEffectiveItemLevel(unit, slot, link)
     if tooltipOK and tooltipLevel then return tooltipLevel end
     local ok, _, _, _, baseLevel = SafeAPI(GetItemInfo, link)
     if not ok then baseLevel = nil end
-    return baseLevel and (baseLevel + GetUpgradeDelta(link)) or nil
+    baseLevel = tonumber(baseLevel)
+    return baseLevel and baseLevel > 0 and (baseLevel + GetUpgradeDelta(link)) or nil
 end
 
 local function StatAmount(stats, keyList)
@@ -732,6 +733,7 @@ local function StatProblem(stats, expected)
 end
 
 local function CheckGemPolicy(result, detail, link, entry, expected)
+    local role = entry.specRole or entry.role
     local fields = ParseItemFields(link)
     if not fields then
         result.gemIdentityPending = true
@@ -746,7 +748,7 @@ local function CheckGemPolicy(result, detail, link, entry, expected)
                 gemOK, gemName, gemLink = SafeAPI(GetItemGem, link, index)
                 if not gemOK then gemName, gemLink = nil, nil end
             end
-            local gemID = gemLink and tonumber(gemLink:match("item:(%d+)"))
+            local gemID = type(gemLink) == "string" and tonumber(gemLink:match("item:(%d+)")) or nil
             if not gemID then result.gemIdentityPending = true end
             local rule = gemID and GEM_RULE_DATA[gemID]
             if gemID then
@@ -766,6 +768,7 @@ local function CheckGemPolicy(result, detail, link, entry, expected)
                 infoOK, infoName, _, quality, level = SafeAPI(GetItemInfo, gemLink)
                 if not infoOK then infoName, quality, level = nil, nil, nil end
             end
+            quality, level = tonumber(quality), tonumber(level)
             gemName = gemName or infoName or (rule and rule.name) or ("gem #" .. index)
             local reasons = {}
             if gemID and JEWELCRAFTING_GEMS[gemID] and ProfessionsKnown(entry) and
@@ -787,11 +790,11 @@ local function CheckGemPolicy(result, detail, link, entry, expected)
                     (metaKind == "INT" or metaKind == "AGI" or metaKind == "STR" or
                      metaKind == "PHYSICAL" or metaKind == "CASTER") then
                     ValidationWarning(result, detail, gemName .. ": specialization unavailable")
-                elseif metaKind and (not entry.role or entry.role == "NONE") and
+                elseif metaKind and (not role or role == "NONE") and
                     (metaKind == "HEALER" or metaKind == "TANK") then
                     ValidationWarning(result, detail, gemName .. ": role unavailable")
                 else
-                    local metaProblem = MetaProblem(metaKind, expected, entry.role)
+                    local metaProblem = MetaProblem(metaKind, expected, role)
                     if metaProblem then reasons[#reasons + 1] = metaProblem end
                 end
             elseif gemID and infoName and quality and level then
@@ -799,7 +802,7 @@ local function CheckGemPolicy(result, detail, link, entry, expected)
                 if level < 90 then reasons[#reasons + 1] = "older than the MoP level-90 gem tier" end
                 local statsOK, live = SafeAPI(GetItemStats, gemLink)
                 if not statsOK then live = nil end
-                if live then
+                if type(live) == "table" then
                     local stats = {}
                     for stat, keys in pairs(STAT_KEYS) do stats[stat] = StatAmount(live, keys) end
                     local problem = StatProblem(stats, expected)
@@ -881,8 +884,9 @@ local function CheckEnchantPolicy(result, detail, link, entry, expected, equipLo
         if not entry.class then ValidationWarning(result, detail, detail.enchant .. ": class unavailable")
         elseif entry.class ~= rule.class then reasons[#reasons + 1] = "requires " .. rule.class end
     end
-    if rule.role and entry.role and entry.role ~= "NONE" then
-        if entry.role ~= rule.role then reasons[#reasons + 1] = "requires role " .. rule.role end
+    local role = entry.specRole or entry.role
+    if rule.role and role and role ~= "NONE" then
+        if role ~= rule.role then reasons[#reasons + 1] = "requires role " .. rule.role end
     elseif rule.role then ValidationWarning(result, detail, detail.enchant .. ": role unavailable") end
     if #reasons > 0 then
         local text = "Enchant - " .. detail.enchant .. ": " .. table.concat(reasons, "; ")
@@ -918,22 +922,26 @@ function ARC:AnalyzeUnitGear(unit, entry)
         local detail = { slot = slot, label = SLOT_NAMES[slot], link = link, issues = {}, warnings = {} }
         if slot == 17 then offDetail = detail end
         result.slots[#result.slots + 1] = detail
-        if not linkOK then
+        if not linkOK or (link ~= nil and type(link) ~= "string") then
             detail.pending = true
             ValidationWarning(result, detail, "equipment API failed", true)
         elseif link then
             itemCount = itemCount + 1
             local infoOK, itemName, _, quality, _, _, _, itemSubType, _, equipLoc, itemIcon = SafeAPI(GetItemInfo, link)
             if not infoOK then itemName, quality, itemSubType, equipLoc, itemIcon = nil, nil, nil, nil, nil end
+            quality = tonumber(quality)
+            if quality and (quality < 0 or quality > 7 or quality ~= math.floor(quality)) then quality = nil end
             if slot == 16 then mainEquipLoc = equipLoc end
             local effectiveLevel = ScanEffectiveItemLevel(unit, slot, link)
             result.itemLevels[slot] = effectiveLevel
             detail.name, detail.ilvl = itemName, effectiveLevel
             local textureOK, inventoryTexture = SafeAPI(GetInventoryItemTexture, unit, slot)
             detail.icon = itemIcon or (textureOK and inventoryTexture or nil)
-            detail.pending = not itemName or not effectiveLevel or not equipLoc
+            detail.pending = not itemName or not effectiveLevel or not equipLoc or not quality
             if not infoOK then
                 ValidationWarning(result, detail, "item information API failed", true)
+            elseif itemName and not quality then
+                ValidationWarning(result, detail, "Item quality unavailable", true)
             end
 
             local weight = FIXED_AVERAGE_SLOTS[slot] and 1 or 0
@@ -965,7 +973,12 @@ function ARC:AnalyzeUnitGear(unit, entry)
             local baseItem = itemID and ("item:" .. itemID) or link
             local statsOK, stats = SafeAPI(GetItemStats, baseItem)
             local baseInfoOK, baseName = SafeAPI(GetItemInfo, baseItem)
+            if type(stats) ~= "table" then stats = nil end
             if not statsOK or not baseInfoOK or not stats or not baseName then detail.pending = true end
+            if stats and not next(stats) and ARMOR_SLOTS[slot] and quality and quality >= 3 then
+                detail.pending = true
+                ValidationWarning(result, detail, "Item stats unavailable", true)
+            end
             if not statsOK or not baseInfoOK then
                 ValidationWarning(result, detail, "item stat API failed", true)
             end
@@ -1067,7 +1080,9 @@ function ARC:AnalyzeUnitGear(unit, entry)
         #result.wrongPrimary + #result.wrongArmor + #result.lowItems + #result.missingItems +
         #result.badGems + #result.badEnchants + #result.professionIssues
     entry.gear = result
-    if result.scanned and not result.validationPending then entry.lastGearScan = result.scannedAt end
+    if result.scanned and not result.validationPending then
+        entry.lastGearScan, entry.gearChanged = result.scannedAt, nil
+    end
     return result.averageItemLevel
 end
 

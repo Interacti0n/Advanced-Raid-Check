@@ -63,10 +63,12 @@ for talents, tank stances/Righteous Fury, pets, Growl, Sacrifice, Shaman imbues,
 Healthstones and mixed-version peers.
 
 For session reporting, follow the [session live checklist](SESSION_REPORT.md)
-and specifically confirm a new session's 15-second join/seven-second activity
-thresholds, retroactive threshold credit, excluded 30-second revival grace,
+and specifically confirm a new session's five-second join/seven-second activity
+thresholds, exclusion of shorter packs, retroactive credit, 30-second revival grace,
 dead/offline exclusions, ghost runback continuity and reload during a boss.
 Old saved sessions keep their original limits. Settings affect only new sessions.
+Verify shared reports with and without ARC, including an interrupted transfer,
+localized column labels, chat filters, whisper recipients and ordinary item links.
 
 ## Developer checks
 

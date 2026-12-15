@@ -45,7 +45,7 @@ SLASH COMMANDS
   /arc manual [on|off] - toggle or set manual-only opening
   /arc minimap    - toggle the minimap button
   /arc options    - open the Interface Options panel
-  /arc check      - detailed check of the targeted non-group player
+  /arc check      - check a player or your own gear with no target
   /arc session [start|end] - open, start or finish a raid session report
   /arc help       - list commands
 
@@ -55,6 +55,9 @@ FILES
   Core/ARC_Gear.lua        item level, gems, enchants and stat rules
   Core/ARC_Inspect.lua     inspect fallback
   Core/ARC_Session.lua     raid-session attendance, encounters and activity report
+  Core/ARC_Report.lua      session columns, compact messages and local report links
+  UI/ARC_SessionChat.lua   chat preview and paced delivery
+  UI/ARC_SharedReport.lua  read-only shared player table
   UI/ARC_UI.lua            main window and rendering
   UI/ARC_PlayerCheck.lua   inspect button and standalone player report
   UI/ARC_Options.lua       minimap button and settings
@@ -63,11 +66,7 @@ FILES
   README.md           installation and usage guide
   changelog.txt       release history
 
-OPTIONAL: if you also run ElvUI, add this line to ARC.toc so ElvUI is
-guaranteed to load before ARC (not strictly required - ARC will re-skin
-itself the moment it detects ElvUI either way, but this avoids a one-frame
-flash of the default Blizzard skin):
-  ## OptionalDeps: ElvUI
+ARC.toc lists ElvUI as an optional dependency.
 ===========================================================================]]
 
 local ADDON_NAME = ...
@@ -79,9 +78,10 @@ local ADDON_NAME = ...
 local ARC = {}
 _G.ARC = ARC
 
-ARC.VERSION       = "1.10.1"
+ARC.VERSION       = "1.11.0"
 ARC.NAME          = "Advanced Raid Check"
 ARC.COMM_PREFIX   = "ARC1"                 -- <= 16 chars, addon message prefix
+ARC.TRASH_PREFIX  = "ARCT1"                -- old clients parse unknown ARC1 messages as readiness
 ARC.COMM_MAX_BYTES = 255                   -- legacy MoP addon-message payload limit
 ARC.COMM_HEARTBEAT = 15.0                  -- refresh unchanged peer snapshots
 ARC.REFRESH_EVERY = 1.0                    -- seconds between live refreshes
@@ -89,8 +89,8 @@ ARC.FULL_REFRESH_EVERY = 5.0               -- expensive aura/gear fallback scan
 ARC.CONSUMABLE_WARN_SECONDS = 300          -- warn when flask/food has <= 5 min left
 ARC.BROADCAST_MIN_GAP = 2.0                -- don't self-broadcast more often than this
 ARC.INSPECT_RETRY_GAP = 12.0               -- seconds before retrying a failed inspect
-ARC.DB_SCHEMA_VERSION = 2                  -- independent from the addon release version
-ARC.TRASH_DEFAULTS = { joinGrace = 15, activeGap = 7, reviveGrace = 30 }
+ARC.DB_SCHEMA_VERSION = 3                  -- independent from the addon release version
+ARC.TRASH_DEFAULTS = { joinGrace = 5, activeGap = 7, reviveGrace = 30 }
 
 local function L(key, ...)
     if ARC.Text then return ARC:Text(key, ...) end
@@ -103,13 +103,19 @@ end
 --=============================================================================
 
 -- Migrations are deliberately incremental and must remain safe to run again.
--- Add future changes as DB_MIGRATIONS[3], [4], ... and only modify fields that
+-- Add future changes as DB_MIGRATIONS[4], [5], ... and only modify fields that
 -- belong to that schema step.  Version 1 tags the legacy database; its shape is
 -- already compatible, so no stored settings or session reports need rewriting.
 local DB_MIGRATIONS = {
     [1] = function(_) end,
     [2] = function(db)
         if type(db.trashSettings) ~= "table" then db.trashSettings = {} end
+    end,
+    [3] = function(db)
+        -- Migrate the old default once. Active and saved reports own their policy.
+        if type(db.trashSettings) == "table" and tonumber(db.trashSettings.joinGrace) == 15 then
+            db.trashSettings.joinGrace = 5
+        end
     end,
 }
 
@@ -239,13 +245,11 @@ local FOOD_BUFF_NAMES = BuildLocalizedSpellNames(FOOD_SPELL_IDS, FOOD_BUFF_NAME)
 
 -- MoP consolidated raid buff categories (5.x). One source of each is enough;
 -- we simply flag "present / not present" per category.
-local STAMINA_BUFFS = {
-    ["Power Word: Fortitude"] = true,
-    ["Blood Pact"]            = true,
-    ["Commanding Shout"]      = true,
-    ["Qiraji Fortitude"]      = true,
-}
-local STAMINA_BUFF_IDS = { [21562] = true, [6307] = true, [469] = true, [90364] = true }
+local STAMINA_BUFF_IDS = { [21562] = true, [6307] = true, [469] = true, [90364] = true, [109773] = true }
+local STAMINA_BUFFS = BuildLocalizedSpellNames(STAMINA_BUFF_IDS)
+for _, name in ipairs({
+    "Power Word: Fortitude", "Blood Pact", "Commanding Shout", "Qiraji Fortitude", "Dark Intent",
+}) do STAMINA_BUFFS[name] = true end
 local STATS_BUFFS = {
     ["Mark of the Wild"]      = true,
     ["Gift of the Wild"]      = true,
@@ -388,6 +392,12 @@ local function GetSelfSpec()
     return id, name, icon, role
 end
 
+local function GetAuraSource(caster)
+    if not caster then return nil end
+    local ok, source = pcall(GetUnitIdentity, caster)
+    return ok and source or nil
+end
+
 local function ScanUnitBuffsUnsafe(unit)
     local out = {
         auras = {}, auraNames = {},
@@ -409,7 +419,6 @@ local function ScanUnitBuffsUnsafe(unit)
         if not name then break end
         if spellID then out.auras[spellID] = true end
         out.auraNames[name] = true
-        local source = caster and GetUnitIdentity(caster) or nil
         if (not out.flask) and (FLASK_SPELL_IDS[spellID] or FLASK_NAMES[name] or name:find(FLASK_NAME_PATTERN)) then
             out.flask, out.flaskName, out.flaskIcon = true, name, icon
             out.flaskStat = FLASK_STATS[spellID] or FLASK_STAT_NAMES[name]
@@ -418,13 +427,13 @@ local function ScanUnitBuffsUnsafe(unit)
             out.food, out.foodName, out.foodIcon = true, name, icon
             if duration and duration > 0 and expiresAt and expiresAt > 0 then out.foodExpiresAt = expiresAt end
         elseif (not out.sta) and (STAMINA_BUFF_IDS[spellID] or STAMINA_BUFFS[name]) then
-            out.sta, out.staName, out.staIcon, out.staSource = true, name, icon, source
+            out.sta, out.staName, out.staIcon, out.staSource = true, name, icon, GetAuraSource(caster)
         elseif (not out.stat) and (STATS_BUFF_IDS[spellID] or STATS_BUFFS[name]) then
-            out.stat, out.statName, out.statIcon, out.statSource = true, name, icon, source
+            out.stat, out.statName, out.statIcon, out.statSource = true, name, icon, GetAuraSource(caster)
         elseif (not out.crit) and (CRIT_BUFF_IDS[spellID] or CRIT_BUFFS[name]) then
-            out.crit, out.critName, out.critIcon, out.critSource = true, name, icon, source
+            out.crit, out.critName, out.critIcon, out.critSource = true, name, icon, GetAuraSource(caster)
         elseif (not out.mast) and (MASTERY_BUFF_IDS[spellID] or MASTERY_BUFFS[name]) then
-            out.mast, out.mastName, out.mastIcon, out.mastSource = true, name, icon, source
+            out.mast, out.mastName, out.mastIcon, out.mastSource = true, name, icon, GetAuraSource(caster)
         end
     end
     return out
@@ -464,16 +473,33 @@ local function GetOrCreateEntry(fullName)
     return e
 end
 
+local function IsOnline(unit)
+    if not UnitIsConnected then return true end
+    local connected = UnitIsConnected(unit)
+    return connected ~= nil and connected ~= false and connected ~= 0
+end
+
+local function InvalidateGear(entry)
+    -- A response to an earlier raid request could otherwise put the old
+    -- gear verdict back on screen immediately after an equipment change.
+    local request = ARC.inspectRequest
+    if request and request.kind == "raid" and request.entry == entry and request.startedAt then
+        request.superseded = true
+    end
+    entry.gear, entry.lastGearScan, entry.gearChanged = nil, nil, true
+end
+
 -- Pull everything that's freely readable for one unit (works for anyone,
 -- ARC or not) and merge it into the roster entry.
 function ARC:ExpirePeerReport(e)
     if not e or not e.lastComm or e.commExpired or
         (e.unit and UnitIsUnit(e.unit, "player")) or GetTime() - e.lastComm <= 120 then return end
     e.commExpired = true
-    e.durPct, e.durWorst, e.ilvl = nil, nil, nil
+    e.durPct, e.durWorst = nil, nil
+    if not e.ilvlApprox then e.ilvl = nil end
     if e.specSource == "comm" then
-        e.specID, e.specName, e.specIcon, e.specSource = nil, nil, nil, nil
-        e.gear, e.lastGearScan = nil, nil
+        e.specID, e.specName, e.specIcon, e.specSource, e.specRole = nil, nil, nil, nil, nil
+        InvalidateGear(e)
     end
 end
 
@@ -491,7 +517,7 @@ local function RefreshUnitPublicData(unit)
     e.class = select(2, UnitClass(unit))
     e.role  = UnitGroupRolesAssigned(unit) -- "TANK" | "HEALER" | "DAMAGER" | "NONE"
     local isSelf = UnitIsUnit(unit, "player")
-    e.online = (not UnitIsConnected) or UnitIsConnected(unit)
+    e.online = IsOnline(unit)
     e.dead = UnitIsDeadOrGhost and UnitIsDeadOrGhost(unit) or false
     e.afk = UnitIsAFK and UnitIsAFK(unit) or false
     local visible = (not UnitIsVisible) or UnitIsVisible(unit)
@@ -523,7 +549,6 @@ local function RefreshUnitPublicData(unit)
     if e.auraDataAvailable then
         local buffs = ScanUnitBuffs(unit)
         if buffs then
-            e.auraScanFailed = nil
             e.buffs = buffs
             e.flask, e.flaskName, e.flaskIcon, e.flaskExpiresAt =
                 buffs.flask, buffs.flaskName, buffs.flaskIcon, buffs.flaskExpiresAt
@@ -539,7 +564,7 @@ local function RefreshUnitPublicData(unit)
                 buffs.staSource, buffs.statSource, buffs.critSource, buffs.mastSource
             e.lastAuraScan = GetTime()
         else
-            e.auraScanFailed, e.auraDataAvailable, e.buffs = true, false, nil
+            e.auraDataAvailable, e.buffs = false, nil
             e.flask, e.food, e.sta, e.stat, e.crit, e.mast = nil, nil, nil, nil, nil, nil
             e.flaskName, e.foodName, e.staName, e.statName, e.critName, e.mastName = nil, nil, nil, nil, nil, nil
             e.flaskIcon, e.foodIcon, e.staIcon, e.statIcon, e.critIcon, e.mastIcon = nil, nil, nil, nil, nil, nil
@@ -550,7 +575,8 @@ local function RefreshUnitPublicData(unit)
 
     if isSelf then
         local id, sname, icon, role = GetSelfSpec()
-        e.specID, e.specName, e.specIcon, e.specSource = id, sname, icon, "self"
+        if e.specID ~= id then InvalidateGear(e) end
+        e.specID, e.specName, e.specIcon, e.specSource, e.specRole = id, sname, icon, "self", role
         local avgAll, avgEquipped = GetAverageItemLevel()
         e.ilvl, e.ilvlApprox = Round(avgEquipped or avgAll), false
         e.durPct, e.durWorst = GetSelfDurability()
@@ -621,11 +647,12 @@ function ARC:RefreshRosterStatus()
                 e.unit = unit
                 self:ExpirePeerReport(e)
                 e.role = UnitGroupRolesAssigned(unit)
-                e.online = (not UnitIsConnected) or UnitIsConnected(unit)
+                e.online = IsOnline(unit)
                 e.dead = UnitIsDeadOrGhost and UnitIsDeadOrGhost(unit) or false
                 e.afk = UnitIsAFK and UnitIsAFK(unit) or false
                 local visible = (not UnitIsVisible) or UnitIsVisible(unit)
-                e.auraDataAvailable = e.online and visible and not e.auraScanFailed
+                if not (e.online and visible) then e.buffs = nil end
+                e.auraDataAvailable = e.buffs ~= nil
                 if UnitIsUnit(unit, "player") then
                     e.inspectable = true
                 elseif CanInspect then
@@ -697,7 +724,9 @@ function ARC:ReadSelfProfessions()
     if type(GetProfessions) ~= "function" or type(GetProfessionInfo) ~= "function" then return out, false, "?" end
     local ok, first, second = pcall(GetProfessions)
     if not ok then return out, false, "?" end
-    for _, index in ipairs({ first, second }) do
+    local slots = { first, second }
+    for slot = 1, 2 do
+        local index = slots[slot]
         if index then
             local read, name, _, _, _, _, _, skillLine = pcall(GetProfessionInfo, index)
             if not read then return {}, false, "?" end
@@ -812,14 +841,14 @@ local function BuildSelfPayload()
     return table.concat(parts, "^")
 end
 
-function ARC:SendAddonPayload(msg)
+function ARC:SendAddonPayload(msg, prefix)
     if not (IsInGroup() or IsInRaid()) or type(msg) ~= "string" or #msg > ARC.COMM_MAX_BYTES then
         return false
     end
     local sender = C_ChatInfo and C_ChatInfo.SendAddonMessage or SendAddonMessage
     if type(sender) ~= "function" then return false end
     local chatType = IsInRaid() and "RAID" or "PARTY"
-    local ok, result = pcall(sender, ARC.COMM_PREFIX, msg, chatType)
+    local ok, result = pcall(sender, prefix or ARC.COMM_PREFIX, msg, chatType)
     if not ok or result == false then
         if not ARC.commSendWarningShown then
             print("|cffffcc00ARC:|r the server rejected an addon-channel report; ARC will retry safely.")
@@ -912,21 +941,33 @@ local function HandleCommMessage(sender, msg)
         end
     end
     specID = tonumber(specID)
+    local resolvedSpec = false
     if specID and specID > 0 and GetSpecializationInfoByID then
         local ok, id, sname, _, icon, _, role = pcall(GetSpecializationInfoByID, specID)
         if ok and id then
-            if e.specID ~= id then e.talents, e.lastGearScan, e.sacrifice = nil, nil, nil end
-            e.specID, e.specName, e.specIcon, e.specSource = id, sname, icon, "comm"
+            if e.specID ~= id then
+                e.talents, e.sacrifice = nil, nil
+                InvalidateGear(e)
+            end
+            e.specID, e.specName, e.specIcon, e.specSource, e.specRole = id, sname, icon, "comm", role
+            resolvedSpec = true
         end
+    end
+    if not resolvedSpec and e.specSource == "comm" then
+        e.specID, e.specName, e.specIcon, e.specSource, e.specRole = nil, nil, nil, nil, nil
+        e.talents, e.sacrifice = nil, nil
+        InvalidateGear(e)
     end
     ilvl = tonumber(ilvl)
     if ilvl and ilvl > 0 and ilvl < 10000 then
+        local previousLevel = e.ilvl or (e.gear and e.gear.averageItemLevel)
+        if previousLevel and ilvl ~= previousLevel then InvalidateGear(e) end
         e.ilvl, e.ilvlApprox = ilvl, false
+    elseif not e.ilvlApprox then
+        e.ilvl = nil
     end
     dur = tonumber(dur)
-    if dur and dur >= 0 and dur <= 100 then
-        e.durPct = dur
-    end
+    e.durPct = dur and dur >= 0 and dur <= 100 and dur or nil
     durWorst = tonumber(durWorst)
     if durWorst and durWorst >= 0 and durWorst <= 100 then
         e.durWorst = durWorst
@@ -960,8 +1001,9 @@ local function HandleCommMessage(sender, msg)
                 professions, true, "comm", GetTime(), professionCode
         end
     end
-    if previousProfessionCode ~= e.professionCode then e.lastGearScan = nil end
+    if previousProfessionCode ~= e.professionCode then InvalidateGear(e) end
     if ARC.ScanSelfBuffs then e.selfBuffs = ARC:ScanSelfBuffs(e.unit, e) end
+    return e
 end
 
 -- Private cross-file API. Public addon methods remain on ARC; this table only
@@ -975,6 +1017,7 @@ ARC.Internal = {
     GetUnitIdentity = GetUnitIdentity,
     SetFrameShown = SetFrameShown,
     GetGroupUnits = GetGroupUnits,
+    IsOnline = IsOnline,
     GetOrCreateEntry = GetOrCreateEntry,
     RefreshUnitPublicData = RefreshUnitPublicData,
     HandleCommMessage = HandleCommMessage,
@@ -1020,7 +1063,8 @@ function ARC:ScanTalents(unit, entry, inspectReady)
     local inspectSpecReady = not inspect
     if inspect and inspectReady and GetInspectSpecialization then
         local ok, inspectedSpec = pcall(GetInspectSpecialization, unit)
-        inspectSpecReady = ok and tonumber(inspectedSpec) and inspectedSpec > 0 or false
+        inspectedSpec = ok and tonumber(inspectedSpec) or nil
+        inspectSpecReady = inspectedSpec ~= nil and inspectedSpec > 0
     end
     local ready = GetTalentInfo and inspectSpecReady
     for tier = 1, 6 do
@@ -1234,19 +1278,31 @@ function ARC:DecodePreparation(pet, growl, stone, guid, form, specID)
     return { pet = pet, growl = growl, healthstone = stone, petGUID = guid ~= "-" and guid or nil, form = form, specID = specID, checkedAt = GetTime() }
 end
 
-function ARC:GetHealthstoneStatus(entry)
-    -- Don't demand a conjured item from a solo city player or a raid with no
-    -- warlock able to supply it. Inspect cannot read someone else's bags.
-    local grouped, supplier = false, false
+-- One short-lived snapshot per render. Standalone tooltips take their own.
+function ARC:HealthstoneGroup()
+    local group = { guids = {}, units = {} }
     if IsInGroup() or IsInRaid() then
         for _, unit in ipairs(GetGroupUnits()) do
             if UnitExists(unit) then
-                if entry.unit and UnitIsUnit(unit, entry.unit) and (not entry.guid or UnitGUID(unit) == entry.guid) then grouped = true end
-                if select(2, UnitClass(unit)) == "WARLOCK" and (not UnitIsConnected or UnitIsConnected(unit)) then supplier = true end
+                local guid = UnitGUID(unit)
+                if guid then group.guids[guid] = true end
+                group.units[unit] = true
+                if not group.supplier and select(2, UnitClass(unit)) == "WARLOCK" and IsOnline(unit) then
+                    group.supplier = true
+                end
             end
         end
     end
-    if not grouped or not supplier then return "-", "neutral", "Healthstone: no applicable group/warlock supplier" end
+    return group
+end
+
+function ARC:GetHealthstoneStatus(entry, group)
+    group = group or self:HealthstoneGroup()
+    local guid = entry.unit and UnitGUID(entry.unit)
+    if not group.supplier or (entry.guid and entry.guid ~= guid) or
+        not (group.guids[guid] or group.units[entry.unit]) then
+        return "-", "neutral", "Healthstone: no applicable group/warlock supplier"
+    end
     -- Inspect cannot read another player's bags. Do not let the absence of ARC
     -- turn a private-data check into a warning that blocks the raid verdict.
     if not entry.hasARC then

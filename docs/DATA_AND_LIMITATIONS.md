@@ -31,8 +31,12 @@ instead of inventing a pass or failure. The deliberate exceptions are remote
 For players without ARC, specialization, equipment and item level come from the
 inspect API. Requests are GUID-checked, separated by at least two seconds and
 cancel safely if another inspect replaces them. Manual ARC Check requests take
-priority over the background raid queue; background scans pause while the
-Blizzard inspect window is open.
+priority over the background raid queue. New background scans pause while
+the raid window is hidden or the Blizzard inspect window is open. An owner
+report changing item level, spec or professions invalidates the old gear
+verdict and prioritizes a new scan. A gem change at the same item level can
+still require a routine scan. Gear rules use the specialization's role when
+known, even if a different group role is assigned.
 
 The item-level scanner reads the effective value shown by the item tooltip,
 including MoP upgrades, and uses standard 16-slot equipment weighting. It is
@@ -47,7 +51,7 @@ empty values. A failed call invalidates that data area and becomes
 
 ## Addon-channel reports
 
-ARC reports only information the sender can reliably read about itself. The
+Readiness reports contain information the sender can read about itself. The
 channel improves private-data checks and freshness; it does not grant access to
 arbitrary character data or bypass inspect range.
 
@@ -63,6 +67,18 @@ result. This is required to record an empty bonus roll; a player without ARC
 cannot be classified as having rolled or skipped when no public item exists.
 Incoming bonus data is accepted only for the authenticated sender and a locally
 recorded boss kill. Exact item links are bounded and validated before storage.
+
+During trash fights, ARC 1.11 also exchanges recent direct and passive combat
+observations for group members on a separate group addon prefix. These are
+peer observations subject to log range, packet loss, clock differences and
+the accuracy of the reporting client. Automatic tracking sends no activity
+history or idle totals. See [Shared observations](SESSION_REPORT.md#shared-observations).
+
+**Chat** can explicitly share selected session statistics, including trash
+idle time. Everyone in the destination can read them. ARC creates its clickable
+link locally, so the link provides no privacy. In a custom chat window that
+bypasses the game chat filters, the original text may remain visible.
+See [Share a report](SESSION_REPORT.md#share-a-report-in-chat).
 
 Grouped clients refresh relevant reports at least every 15 seconds, subject to
 the existing two-second minimum send interval. Time-sensitive pet, stance,
@@ -89,7 +105,9 @@ See [Gear rules](GEAR_RULES.md) for the exact policy.
 
 ## Aura and server-core differences
 
-Aura checks primarily use locale-neutral spell IDs. Food detection is limited
+Aura checks primarily use locale-neutral spell IDs. The Stamina column includes
+Warlock Dark Intent (109773). A returning player stays unverified until a fresh
+aura scan succeeds. Food detection is limited
 to verified MoP 250/275/300-stat and patch 5.4 food auras, with `Well Fed` kept
 as a name fallback for private-server cores that rewrite spell IDs. Other
 English-name fallbacks are retained where incomplete aura data requires them.
@@ -108,12 +126,15 @@ does not estimate it from deaths or repair costs.
 
 Session trash inactivity is intentionally approximate. It measures the absence
 of recorded combat participation using each session's captured tolerances
-(new defaults: 15 seconds to join, seven between actions, 30 after revival); it
-is not proof of real-world AFK behavior. See [Session reports](SESSION_REPORT.md).
+(five seconds to join, seven between actions, 30 after revival by default).
+Packs shorter than the join grace have no effect on personal statistics in
+new sessions. A gap cannot prove real-world AFK behavior. See
+[Session reports](SESSION_REPORT.md).
 Dead/offline intervals and revival grace are excluded. Personal periodic effects
 and auto-attacks remain activity, but pet events never credit their owner.
 No combat flag alone opens or extends a pack. A client outside combat-log range
-cannot observe distant activity and may under-record that period; real hostile
+can miss distant activity unless another recorder sees it during a shared pack.
+Real hostile
 events continuing after a nominal kill can still keep a trash window open.
 # Remote report freshness
 

@@ -254,8 +254,7 @@ local function SetUnknownPresenceIcon(tex)
     tex:SetAlpha(0.9)
 end
 
-local function SetConsumableIcon(tex, entry, key)
-    local status = ARC:GetConsumableStatus(entry, key)
+local function SetConsumableIcon(tex, entry, key, status)
     if status == "unknown" then
         SetUnknownPresenceIcon(tex)
     elseif status == "missing" then
@@ -589,7 +588,7 @@ local function CreateRow(parent, index)
         if e.gear and e.gear.scannedAt then GameTooltip:AddLine(L("Gear scan: %ds ago", math.floor(math.max(0, GetTime() - e.gear.scannedAt))), 0.7, 0.8, 0.9) end
         if e.lastComm and e.hasARC then GameTooltip:AddLine(L("Last ARC message: %ds ago", math.floor(math.max(0, GetTime() - e.lastComm))), 0.7, 0.8, 0.9) end
 
-        if e.flask then
+        if e.auraDataAvailable and e.flask then
             local flaskName = e.flaskName
             if flaskName then
                 local detail = GetBuffTooltipDetail(e.unit, flaskName)
@@ -604,7 +603,7 @@ local function CreateRow(parent, index)
                     status == "expiring" and 0.65 or 0.9, status == "expiring" and 0.15 or 0.7)
             end
         end
-        if e.food then
+        if e.auraDataAvailable and e.food then
             local foodName = e.foodName
             local detail = foodName and GetBuffTooltipDetail(e.unit, foodName)
             GameTooltip:AddLine(L("Food: %s", detail or foodName or "Well Fed"), 1, 0.82, 0)
@@ -620,7 +619,7 @@ local function CreateRow(parent, index)
         if e.statName then raidBuffs[#raidBuffs + 1] = e.statName end
         if e.critName then raidBuffs[#raidBuffs + 1] = e.critName end
         if e.mastName then raidBuffs[#raidBuffs + 1] = e.mastName end
-        if #raidBuffs > 0 then
+        if e.auraDataAvailable and #raidBuffs > 0 then
             GameTooltip:AddLine(L("Raid buffs: %s", table.concat(raidBuffs, ", ")), 0.7, 0.9, 0.7)
         end
 
@@ -1113,6 +1112,12 @@ local function BuildMainFrame()
         f.announce:SetText(L("Announce Missing"))
         for _, label in ipairs(f.header.labels or {}) do label:SetText(L(label.localeKey)) end
     end) end
+    f:HookScript("OnHide", function()
+        wipe(ARC.inspectQueue)
+        if ARC.inspectRequest and ARC.inspectRequest.kind == "raid" and not ARC.inspectRequest.startedAt then
+            ARC.inspectRequest = nil
+        end
+    end)
     f:Hide()
     return f
 end
@@ -1146,6 +1151,7 @@ local function FormatDur(e)
 end
 
 local function FormatGear(e)
+    if e.gearChanged and not e.gear then return "?" end
     if not e.gear or not e.gear.scanned then return "..." end
     if e.gear.issueCount == 0 then return e.gear.auditComplete and "OK" or "?" end
     return "!" .. e.gear.issueCount
@@ -1193,33 +1199,41 @@ local function ReadinessCell(widget, text, tone)
     else widget:SetTextColor(0.2, 1, 0.2) end
 end
 
-function ARC:GetPlayerReadinessState(e)
+local function ReviewEntry(e, group)
+    local check = {}
+    check.flask = ARC:GetConsumableStatus(e, "flask")
+    check.food = ARC:GetConsumableStatus(e, "food")
+    check.talent, check.talTone = ARC:GetTalentStatus(e)
+    check.buff, check.buffTone = ARC:GetSelfBuffStatus(e)
+    check.stone, check.stoneTone = ARC:GetHealthstoneStatus(e, group)
+    return check
+end
+
+function ARC:GetPlayerReadinessState(e, check)
     if not e or e.online == false or e.dead or e.afk then return "bad" end
     if e.ready == "notready" then return "bad" end
 
-    local flaskStatus = self:GetConsumableStatus(e, "flask")
-    local foodStatus = self:GetConsumableStatus(e, "food")
+    check = check or ReviewEntry(e)
+    local flaskStatus, foodStatus = check.flask, check.food
     if flaskStatus == "missing" or flaskStatus == "expiring" or flaskStatus == "wrong" or
         foodStatus == "missing" or foodStatus == "expiring" then return "bad" end
     if e.gear and e.gear.scanned and (e.gear.issueCount or 0) > 0 then return "bad" end
-    if select(2, self:GetTalentStatus(e)) == "bad" or
-        select(2, self:GetSelfBuffStatus(e)) == "bad" or
-        select(2, self:GetHealthstoneStatus(e)) == "bad" then return "bad" end
+    if check.talTone == "bad" or check.buffTone == "bad" or check.stoneTone == "bad" then return "bad" end
 
     if self.readyCheckActive and (e.ready == nil or e.ready == "waiting") then return "warn" end
     if flaskStatus == "unknown" or foodStatus == "unknown" then return "warn" end
     if not e.gear or not e.gear.scanned or e.gear.validationPending or not e.gear.auditComplete then return "warn" end
-    if select(2, self:GetTalentStatus(e)) == "warn" or
-        select(2, self:GetSelfBuffStatus(e)) == "warn" or
-        select(2, self:GetHealthstoneStatus(e)) == "warn" then return "warn" end
+    if check.talTone == "warn" or check.buffTone == "warn" or check.stoneTone == "warn" then return "warn" end
     return "good"
 end
 
-function ARC:GetRaidReadinessVerdict()
+function ARC:GetRaidReadinessVerdict(checks, setupTone)
     local roster, order = self:GetDisplayRoster()
+    if not setupTone and not self.demoRoster then setupTone = select(2, self:GetRaidSetupStatus()) end
+    local group = not checks and self:HealthstoneGroup()
     local bad, unknown = 0, 0
     for _, name in ipairs(order) do
-        local state = self:GetPlayerReadinessState(roster[name])
+        local state = self:GetPlayerReadinessState(roster[name], checks and checks[name] or ReviewEntry(roster[name], group))
         if state == "bad" then bad = bad + 1
         elseif state == "warn" then unknown = unknown + 1 end
     end
@@ -1227,14 +1241,95 @@ function ARC:GetRaidReadinessVerdict()
         local suffix = unknown > 0 and L("; %d unverified", unknown) or ""
         return L("NOT READY - %d players with confirmed issues%s", bad, suffix), "bad", bad, unknown
     end
+    if setupTone == "bad" then return L("NOT READY - check raid settings"), "bad", bad, unknown end
     if unknown > 0 then
         return L("CHECK INCOMPLETE - %d players unverified", unknown), "warn", bad, unknown
     end
     if #order == 0 then return L("CHECK INCOMPLETE - roster unavailable"), "warn", 0, 0 end
+    if setupTone == "warn" and (ARC_DB.raidSetup.difficulty ~= 0 or ARC_DB.raidSetup.loot ~= "any") then
+        return L("CHECK INCOMPLETE - raid settings unverified"), "warn", 0, 0
+    end
     return L("READY TO PULL - all verified checks passed"), "good", 0, 0
 end
 
-function ARC:Render()
+local function DrawRosterRow(row, name, e, i, check, versionState)
+    row.fullName = name
+    row:Show()
+    SetReadyIcon(row.ready, e.ready)
+    SetRoleIcon(row.role, e.role)
+
+    if e.specIcon then
+        row.spec:SetVertexColor(1, 1, 1, 1)
+        row.spec:SetDesaturated(false)
+        row.spec:SetAlpha(1)
+        row.spec:SetTexture(e.specIcon)
+        row.spec:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        row.spec:Show()
+        if row.spec.backdrop then row.spec.backdrop:Show() end
+    else
+        row.spec:SetTexture(nil)
+        row.spec:Hide()
+        if row.spec.backdrop then row.spec.backdrop:Hide() end
+    end
+
+    local r, g, b = ClassColor(e.class)
+    row.name:SetText(FormatPlayerName(e, name))
+    row.name:SetTextColor(r, g, b)
+
+    if e.auraDataAvailable then
+        SetConsumableIcon(row.flask, e, "flask", check.flask)
+        SetConsumableIcon(row.food, e, "food", check.food)
+        SetPresenceIcon(row.sta, e.sta, e.staIcon or (e.sta and "Interface\\Icons\\Spell_Holy_WordFortitude"))
+        SetPresenceIcon(row.stat, e.stat, e.statIcon or (e.stat and "Interface\\Icons\\Spell_Magic_GreaterBlessingOfKings"))
+        SetPresenceIcon(row.crit, e.crit, e.critIcon or (e.crit and "Interface\\Icons\\Ability_Druid_ChallangingRoar"))
+        SetPresenceIcon(row.mast, e.mast, e.mastIcon or (e.mast and "Interface\\Icons\\Ability_Paladin_SheathofLight"))
+    else
+        SetUnknownPresenceIcon(row.flask)
+        SetUnknownPresenceIcon(row.food)
+        SetUnknownPresenceIcon(row.sta)
+        SetUnknownPresenceIcon(row.stat)
+        SetUnknownPresenceIcon(row.crit)
+        SetUnknownPresenceIcon(row.mast)
+    end
+
+    row.ilvl:SetText(FormatIlvl(e))
+
+    local durText = FormatDur(e)
+    row.dur:SetText(durText)
+    if e.hasARC and e.durPct then
+        row.dur:SetTextColor(DurabilityColor(e.durWorst or e.durPct))
+    else
+        row.dur:SetTextColor(0.5, 0.5, 0.5)
+    end
+
+    row.gear:SetText(FormatGear(e))
+    if e.gear and e.gear.auditComplete and e.gear.issueCount == 0 then
+        row.gear:SetTextColor(0.2, 1, 0.2)
+    elseif e.gear and e.gear.scanned and e.gear.issueCount and e.gear.issueCount > 0 then
+        row.gear:SetTextColor(1, 0.25, 0.25)
+    elseif e.gear and e.gear.scanned then
+        row.gear:SetTextColor(1, 0.78, 0.2)
+    else
+        row.gear:SetTextColor(0.6, 0.6, 0.6)
+    end
+
+    if not e.hasARC then row.arc:SetText("-")
+    elseif versionState == -1 then row.arc:SetText(L("Old"))
+    elseif versionState == 1 then row.arc:SetText(L("New"))
+    elseif versionState == nil then row.arc:SetText("?")
+    else row.arc:SetText(L("Yes")) end
+    ReadinessCell(row.tal, check.talent, check.talTone)
+    ReadinessCell(row.selfBuff, check.buff, check.buffTone)
+    ReadinessCell(row.hs, check.stone, check.stoneTone)
+    local healthTone = ARC:GetConnectionHealth(e)
+    if healthTone == "bad" then row.arc:SetTextColor(1, 0.25, 0.25)
+    elseif healthTone == "warn" then row.arc:SetTextColor(1, 0.78, 0.2)
+    elseif healthTone == "good" then row.arc:SetTextColor(0.2, 1, 0.7)
+    else row.arc:SetTextColor(0.5, 0.5, 0.5) end
+    ApplyRowVisualState(row, e, i)
+end
+
+function ARC:Render(changedUnits)
     local f = self.frame
     if not f or not f:IsShown() then return end
 
@@ -1247,14 +1342,17 @@ function ARC:Render()
         if self.demoRoster then f.announce:Disable() else f.announce:Enable() end
     end
     local roster, order = self:GetDisplayRoster()
-    local verdictText, verdictTone = self:GetRaidReadinessVerdict()
+    local checks, group = {}, self:HealthstoneGroup()
+    for _, name in ipairs(order) do checks[name] = ReviewEntry(roster[name], group) end
     local setupText, setupTone
     if self.demoRoster then
         setupText, setupTone = L("DEMO ROSTER - temporary data, not saved"), "neutral"
     else
         setupText, setupTone = self:GetRaidSetupStatus()
     end
-    f.raidBanner.label:SetText(verdictText .. "\n" .. setupText)
+    local verdictText, verdictTone = self:GetRaidReadinessVerdict(checks, setupTone)
+    if setupTone == "bad" then f.raidBanner.label:SetText(setupText .. "\n" .. verdictText)
+    else f.raidBanner.label:SetText(verdictText .. "\n" .. setupText) end
     local bannerTone = (verdictTone == "bad" or setupTone == "bad") and "bad" or
         ((verdictTone == "warn" or setupTone == "warn") and "warn" or "good")
     if bannerTone == "bad" then
@@ -1270,120 +1368,48 @@ function ARC:Render()
 
     local total, ready, missingFlask, missingFood, gearIssues, arcUsers = 0, 0, 0, 0, 0, 0
     local expiringConsumables, oldArc, inspected, inspectUnavailable = 0, 0, 0, 0
-    local talentIssues, selfBuffIssues, stoneIssues = 0, 0, 0
+    local talentIssues, selfBuffIssues, stoneIssues, unverifiedGear = 0, 0, 0, 0
 
     for i, name in ipairs(order) do
         local e = roster[name]
         local row = self:EnsureRow(i)
-        row.fullName = name
-        row:Show()
+        local check = checks[name]
 
         total = total + 1
         if e.ready == "ready" then ready = ready + 1 end
-        local flaskStatus = self:GetConsumableStatus(e, "flask")
-        local foodStatus = self:GetConsumableStatus(e, "food")
+        local flaskStatus, foodStatus = check.flask, check.food
         if flaskStatus == "missing" or flaskStatus == "wrong" then missingFlask = missingFlask + 1
         elseif flaskStatus == "expiring" then expiringConsumables = expiringConsumables + 1 end
         if foodStatus == "missing" then missingFood = missingFood + 1
         elseif foodStatus == "expiring" then expiringConsumables = expiringConsumables + 1 end
         if e.gear and e.gear.scanned and e.gear.issueCount and e.gear.issueCount > 0 then gearIssues = gearIssues + 1 end
-        if e.gear and e.gear.scanned then inspected = inspected + 1
-        elseif e.online == false or e.inspectable == false then inspectUnavailable = inspectUnavailable + 1 end
+        if e.gear and e.gear.scanned and not e.gear.validationPending and e.gear.auditComplete then inspected = inspected + 1
+        elseif e.online == false or e.inspectable == false then inspectUnavailable = inspectUnavailable + 1
+        elseif e.gear and e.gear.scanned and not e.gear.validationPending then unverifiedGear = unverifiedGear + 1 end
         local versionState = e.hasARC and self:CompareVersions(e.arcVersion, self.VERSION)
         if e.hasARC then
             arcUsers = arcUsers + 1
             if versionState == -1 then oldArc = oldArc + 1 end
         end
 
-        SetReadyIcon(row.ready, e.ready)
-        SetRoleIcon(row.role, e.role)
-
-        if e.specIcon then
-            row.spec:SetVertexColor(1, 1, 1, 1)
-            row.spec:SetDesaturated(false)
-            row.spec:SetAlpha(1)
-            row.spec:SetTexture(e.specIcon)
-            row.spec:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-            row.spec:Show()
-            if row.spec.backdrop then row.spec.backdrop:Show() end
-        else
-            row.spec:SetTexture(nil)
-            row.spec:Hide()
-            if row.spec.backdrop then row.spec.backdrop:Hide() end
+        if check.talTone == "bad" then talentIssues = talentIssues + 1 end
+        if check.buffTone == "bad" then selfBuffIssues = selfBuffIssues + 1 end
+        if check.stoneTone == "bad" then stoneIssues = stoneIssues + 1 end
+        if not changedUnits or row.fullName ~= name or changedUnits[e.unit] then
+            DrawRosterRow(row, name, e, i, check, versionState)
         end
-
-        local r, g, b = ClassColor(e.class)
-        row.name:SetText(FormatPlayerName(e, name))
-        row.name:SetTextColor(r, g, b)
-
-        if e.auraDataAvailable then
-            SetConsumableIcon(row.flask, e, "flask")
-            SetConsumableIcon(row.food, e, "food")
-            SetPresenceIcon(row.sta, e.sta, e.staIcon or (e.sta and "Interface\\Icons\\Spell_Holy_WordFortitude"))
-            SetPresenceIcon(row.stat, e.stat, e.statIcon or (e.stat and "Interface\\Icons\\Spell_Magic_GreaterBlessingOfKings"))
-            SetPresenceIcon(row.crit, e.crit, e.critIcon or (e.crit and "Interface\\Icons\\Ability_Druid_ChallangingRoar"))
-            SetPresenceIcon(row.mast, e.mast, e.mastIcon or (e.mast and "Interface\\Icons\\Ability_Paladin_SheathofLight"))
-        else
-            SetUnknownPresenceIcon(row.flask)
-            SetUnknownPresenceIcon(row.food)
-            SetUnknownPresenceIcon(row.sta)
-            SetUnknownPresenceIcon(row.stat)
-            SetUnknownPresenceIcon(row.crit)
-            SetUnknownPresenceIcon(row.mast)
-        end
-
-        row.ilvl:SetText(FormatIlvl(e))
-
-        local durText = FormatDur(e)
-        row.dur:SetText(durText)
-        if e.hasARC and e.durPct then
-            row.dur:SetTextColor(DurabilityColor(e.durWorst or e.durPct))
-        else
-            row.dur:SetTextColor(0.5, 0.5, 0.5)
-        end
-
-        row.gear:SetText(FormatGear(e))
-        if e.gear and e.gear.auditComplete and e.gear.issueCount == 0 then
-            row.gear:SetTextColor(0.2, 1, 0.2)
-        elseif e.gear and e.gear.scanned and e.gear.issueCount and e.gear.issueCount > 0 then
-            row.gear:SetTextColor(1, 0.25, 0.25)
-        elseif e.gear and e.gear.scanned then
-            row.gear:SetTextColor(1, 0.78, 0.2)
-        else
-            row.gear:SetTextColor(0.6, 0.6, 0.6)
-        end
-
-        if not e.hasARC then row.arc:SetText("-")
-        elseif versionState == -1 then row.arc:SetText(L("Old"))
-        elseif versionState == 1 then row.arc:SetText(L("New"))
-        elseif versionState == nil then row.arc:SetText("?")
-        else row.arc:SetText(L("Yes")) end
-        local talText, talTone = self:GetTalentStatus(e)
-        local buffText, buffTone = self:GetSelfBuffStatus(e)
-        local stoneText, stoneTone = self:GetHealthstoneStatus(e)
-        ReadinessCell(row.tal, talText, talTone)
-        ReadinessCell(row.selfBuff, buffText, buffTone)
-        ReadinessCell(row.hs, stoneText, stoneTone)
-        if talTone == "bad" then talentIssues = talentIssues + 1 end
-        if buffTone == "bad" then selfBuffIssues = selfBuffIssues + 1 end
-        if stoneTone == "bad" then stoneIssues = stoneIssues + 1 end
-        local healthTone = self:GetConnectionHealth(e)
-        if healthTone == "bad" then row.arc:SetTextColor(1, 0.25, 0.25)
-        elseif healthTone == "warn" then row.arc:SetTextColor(1, 0.78, 0.2)
-        elseif healthTone == "good" then row.arc:SetTextColor(0.2, 1, 0.7)
-        else row.arc:SetTextColor(0.5, 0.5, 0.5) end
-        ApplyRowVisualState(row, e, i)
     end
 
     for i = #order + 1, #f.rows do
         f.rows[i]:Hide()
     end
 
-    f.summary:SetText(L(
-        "|cff55ff55Ready: %d/%d|r  |cffff8888Flask: %d  Food: %d  Soon: %d  Gear: %d  Talents: %d  Self: %d  HS: %d|r  |cff55ffbbARC: %d/%d%s|r",
-        ready, total, missingFlask, missingFood, expiringConsumables, gearIssues, talentIssues, selfBuffIssues,
-        stoneIssues, arcUsers, total, oldArc > 0 and ("  |cffff5533Old: " .. oldArc .. "|r") or ""
-    ))
+    f.summary:SetText(string.format(
+        "|cff55ff55%s|r  |cffff8888%s|r  |cff55ffbbARC: %d/%d|r%s",
+        L("Ready: %d/%d", ready, total),
+        L("Flask: %d  Food: %d  Soon: %d  Gear: %d  Talents: %d  Self: %d  HS: %d",
+            missingFlask, missingFood, expiringConsumables, gearIssues, talentIssues, selfBuffIssues, stoneIssues),
+        arcUsers, total, oldArc > 0 and ("  |cffff5533" .. L("Old: %d", oldArc) .. "|r") or ""))
 
     -- Longer translations and multi-line setup failures need real space, not
     -- a fixed banner that can hide the last line behind the summary/header.
@@ -1409,9 +1435,10 @@ function ARC:Render()
     local newHeight = topOffset + FOOTER_HEIGHT + visibleRows * ROW_HEIGHT
     f:SetHeight(newHeight)
     f.rowsContainer:SetHeight(totalRows * ROW_HEIGHT)
-    local waiting = math.max(0, total - inspected - inspectUnavailable)
-    local suffix = waiting > 0 and (" (waiting " .. waiting .. ")") or
-        (inspectUnavailable > 0 and (" (unavailable " .. inspectUnavailable .. ")") or "")
+    local waiting = math.max(0, total - inspected - inspectUnavailable - unverifiedGear)
+    local suffix = (waiting > 0 and L(" (waiting %d)", waiting) or "") ..
+        (inspectUnavailable > 0 and L(" (unavailable %d)", inspectUnavailable) or "") ..
+        (unverifiedGear > 0 and L(" (unverified %d)", unverifiedGear) or "")
     f.hint:SetText(self.demoRoster and L("Demo roster - no inspect requests") or
         L("Inspect: %d/%d%s  |  /arc help", inspected, total, suffix))
     if self.demoRoster then f.hint:SetTextColor(0.3, 0.8, 1)

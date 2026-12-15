@@ -77,15 +77,31 @@ It checks:
 - top/weak/PvP enchants, profession options, runeforges, scopes and off-hands;
 - cold gem retries without another inspect or lost ilvl; unknown data cannot pass;
 - hunter ranged weapon ilvl weighting.
-- raid-session attendance, legacy ten-second intervals and configurable 15/7/30
+- raid-session attendance, legacy ten-second intervals and configurable 5/7/30
   trash timing with retroactive threshold credit, excluded dead/offline/revival
   time, reconnect/rejoin, no double counting and no pet-owner credit;
+- heals between hits, evidence cutoffs, friendly and evade events, passive
+  shields, 25-player roster swaps, GUID lookup cost and idle tooltip totals;
+- 1,000 deterministic pack simulations against an independent gap calculation,
+  missed and passive-only packs, two simulated client views, malformed and
+  duplicate observations, interrupted fights and 40-player message bounds;
 - ghost runback continuity, live encounter reload, stale/missed ends, mismatched
   encounter IDs, pull-cap isolation, resets/wipes/kills and copyable reports;
 - unknown-spec meta safety, wrong main-stat flasks, independent banner colors,
   wrapped banner spacing and data freshness hints;
 - opacity, isolated 10-player preview, paused preview inspection, grouped
-  scrolling ElvUI options, atomic timer validation and schema-two defaults.
+  scrolling ElvUI options, atomic timer validation and schema-three migration.
+- exact short-pack cutoffs, delayed peer actions, pet flags and unrelated casts,
+  stable report selection, deletion safety, invalid saves and export snapshots.
+- batched aura events, hidden-window inspection, stale gear invalidation, setup
+  mismatches and rendered Slovak and Czech diagnostics.
+- dead/ghost intervals, offline handoff, logout boundaries and session upgrades,
+  per-player declines, no replies, offline failures and interrupted ready checks.
+- compact chat previews, duplicate names, target whispers, all six destinations,
+  25-player pacing, cancellation and send failures using a mocked chat API,
+- clickable report filters, ordinary item links, sender and channel isolation,
+  partial reports, duplicate and reordered segments, localized tables, sorting,
+  pagination and link eviction.
 - player-grouped session loot, boss attribution, epic-only trash, exact item
   tooltips, bonus-roll sync/deduplication and empty-roll limitations.
 - bounded fair metadata retries, exact-link cache invalidation and delayed

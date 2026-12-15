@@ -17,6 +17,9 @@ other library.
 | `UI/ARC_UI.lua` | Main roster, tooltips, verdict banner and announcements |
 | `UI/ARC_PlayerCheck.lua` | Standalone report plus inspect/context-menu integration |
 | `Core/ARC_Session.lua` | Automatic session lifecycle, attendance, encounters, deaths and activity tables |
+| `Core/ARC_Report.lua` | Selected statistics, compact chat encoding, validation and local links |
+| `UI/ARC_SessionChat.lua` | Player table preview, channel selection and paced chat delivery |
+| `UI/ARC_SharedReport.lua` | Read-only, sortable shared report viewer |
 | `UI/ARC_Options.lua` | Minimap button and Interface Options panel |
 | `ARC.lua` | Event dispatch, update loop and slash commands |
 | `ARC.toc` | Metadata, saved variables and module load order |
@@ -30,9 +33,11 @@ Runtime files are grouped into `Core/`, `UI/` and `Locales/`; only the TOC and
 event/command entry point stay at the root. The Windows 5.4.8 TOC must use
 backslashes (`Core\ARC_Core.lua`); offline tooling normalizes paths to forward
 slashes for host file loading and ZIP entries, without rewriting the TOC.
-Existing filenames, namespaces and
-load order are preserved. `ARC_Session.lua` still owns its report UI as well as
-tracking; this directory-only reorganization does not split or rewrite modules.
+`ARC_Session.lua` owns the report and supplies sorted player rows to the
+optional chat panel via `ARC_Report.lua`. A stale TOC without the chat module keeps the older
+tabs available. The chat queue pins a preview and destination until the
+last line or cancellation. Only the column choices are persisted in
+`ARC_CharDB.chatColumns`.
 `docs/`, `tests/`, `scripts/` and `.github/` are repository-only support folders.
 
 ## Stable compatibility identifiers
@@ -57,8 +62,11 @@ Each migration advances the schema only after success and must be idempotent so
 an interrupted step can safely run again. Unknown fields and session history
 are preserved. If an older addon sees a newer schema, it keeps that version and
 skips migration instead of downgrading or replacing the database.
-Schema 1 tags the legacy shape; schema 2 introduces `trashSettings` defaults
-without rewriting session history. Each new session snapshots those limits.
+Schema 1 tags the legacy shape. Schema 2 introduces `trashSettings`. Schema 3
+changes the old 15-second join grace to 5 once, preserving other valid limits.
+New sessions snapshot the limits and opt into `skipShortPacks`. Existing
+reports keep their original policy. Invalid session records are isolated
+in `ARC_DB.sessionRecovery` under the same 14-day retention limit.
 Defensive presentation defaults reject invalid anchors and non-finite values
 instead of passing them to frame APIs.
 
@@ -88,6 +96,42 @@ separate compact `L1` message under the same `ARC1` prefix. Dispatch occurs
 before readiness parsing, and the session module validates the channel sender,
 matching local boss pull, item hyperlink and per-session limits.
 
+Trash observations use the separate `ARCT1` prefix so older readiness
+parsers ignore them. At most once per two seconds of tracked trash, a client
+can send one packet containing its wall timestamp, an observed enemy GUID,
+a fingerprint of sorted roster GUIDs and four characters per player. Each
+pair encodes the age in tenths of a second of the latest local direct or
+passive event. Two dashes mark an absent sample. Empty snapshots are skipped.
+
+Recipients check the group channel, sender, age, common pack enemy, roster,
+sample bounds and per-sender timestamp. They never relay received events.
+The tracker keeps a short rolling timeline per player so late observations
+can correct recent idle intervals without accumulating the same gap twice.
+At a gap ending with peer-only evidence ARC tolerates 0.50 seconds of transit
+and 0.05 seconds of age rounding. Player counters stay provisional until
+confirmed combat spans the session's join grace. Only aggregate counters
+persist. The optional counters need no history rewrite.
+
+## Shared session tables
+
+The chat preview and receiver use the same compact syntax in every language.
+Each visible message fits 255 bytes, including separators and numbering.
+An ordinary first chat message establishes the ordered column list and an
+expected row count. The chat filter generates a local `arcreport:` link only
+when the viewer and tooltip handler are available. Each chat frame hides
+matching continuations only after showing its own link. Other hyperlinks pass
+through the existing handler.
+
+For multipart messages, `ARCR1` repeats each submitted continuation once on
+the same destination, including the exact whisper target. There is no addon
+traffic for single messages or Say. Ordinary text alone can reconstruct the
+table. No background packet can create a report or open a window. The receiver
+matches sender, route, content tag and part index, tolerates repeats and
+out-of-order continuations, and checks the final row count and checksum.
+The checksum detects changed text. It cannot certify someone's statistics.
+Assembly lasts up to five minutes. The cache holds 24 reports of up to
+200 players and is never written to SavedVariables.
+
 See [Data sources and limitations](DATA_AND_LIMITATIONS.md) and
 [Readiness checks](READINESS_CHECKS.md) for the public behavior and protocol
 freshness rules.
@@ -110,7 +154,9 @@ See [Release checklist](RELEASE_CHECKLIST.md) for packaging and publishing.
 
 Session combat identity is GUID-first; an unknown GUID is never reassigned by
 name to a player. Pet evidence keeps trash detection alive but cannot credit its
-owner. A restored encounter has a guarded missed-end fallback. The pull-history
+owner. Both live and restored encounters guard against missed end events.
+The tracker preserves report selection by session identity and renders only
+the visible tab. The pull-history
 cap still keeps an unrecorded runtime encounter so bosses cannot become trash.
 Loot tooltip metadata is cached per exact item link; unresolved entries use a
 rotating read budget and delayed retries. Preview uses a separate temporary

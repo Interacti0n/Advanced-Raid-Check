@@ -33,15 +33,7 @@ end
 
 --=============================================================================
 -- MINIMAP BUTTON
--- A small, self-contained minimap button - deliberately built with plain
--- Frame/Button API rather than LibDBIcon/LibDataBroker. This sandbox has no
--- network access, so I can't fetch and verify real library source against
--- your client; hand-rolling it avoids embedding unverified library code and
--- keeps ARC a drop-in two-file addon with zero external dependencies. If
--- you'd rather use LibDBIcon (e.g. to match other addons' minimap buttons
--- in a "minimap button bag"), let me know and supply the library files (or
--- confirm another addon already embeds them) and I'll wire ARC into that
--- instead - just say the word.
+-- Native minimap button, positioned by the saved angle.
 --=============================================================================
 
 local function UpdateMinimapButtonPosition(btn)
@@ -395,7 +387,19 @@ function ARC:CreateOptionsPanel()
     local trashApply = CreateFrame("Button", "ARCOptionsTrashApply", content, "UIPanelButtonTemplate")
     trashApply:SetSize(75, 22); Place(trashApply, 430, 612)
     local trashMessage = content:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    panel.trashMessage = trashMessage
     Place(trashMessage, 16, 646); trashMessage:SetWidth(490); trashMessage:SetJustifyH("LEFT"); trashMessage:SetWordWrap(true)
+    local function TrashLimitsMessage(saved)
+        local active = ARC.activeSession and ARC.activeSession.trashSettings
+        if active then
+            local nextLimits = ARC_DB.trashSettings
+            local text = L("Current session: %ds / %ds / %ds. Next session: %ds / %ds / %ds.",
+                active.joinGrace, active.activeGap, active.reviveGrace,
+                nextLimits.joinGrace, nextLimits.activeGap, nextLimits.reviveGrace)
+            return saved and (L("Saved.") .. " " .. text) or text
+        end
+        return saved and L("Saved for the next session.") or L("Defaults: 5s / 7s / 30s. Changes apply to new sessions only.")
+    end
     local function ResetTrashInputs()
         for key, input in pairs(trashInputs) do input:SetText(tostring(ARC_DB.trashSettings[key])); input:ClearFocus() end
     end
@@ -413,7 +417,7 @@ function ARC:CreateOptionsPanel()
         end
         for key, value in pairs(values) do ARC_DB.trashSettings[key] = value end
         ResetTrashInputs()
-        trashMessage:SetText(L("Saved for the next session. The current session keeps its original limits."))
+        trashMessage:SetText(TrashLimitsMessage(true))
         trashMessage:SetTextColor(0.3, 1, 0.3)
     end
     trashApply:SetScript("OnClick", ApplyTrashSettings)
@@ -447,7 +451,7 @@ function ARC:CreateOptionsPanel()
 
     panel.refresh = function()
         ResetTrashInputs()
-        trashMessage:SetText(L("Defaults: 15s / 7s / 30s. Changes apply to new sessions only."))
+        trashMessage:SetText(TrashLimitsMessage(false))
         trashMessage:SetTextColor(0.9, 0.9, 0.9)
         manualCB:SetChecked(ARC_DB.manualMode)
         autohideCB:SetChecked(ARC_DB.autoHide)

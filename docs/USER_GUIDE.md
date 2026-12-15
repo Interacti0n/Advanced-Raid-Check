@@ -39,6 +39,24 @@ The main and raid-setup Options controls also use the available ElvUI handlers.
 
 ## Main window
 
+Use **Raid overview** and **Before pull** in the top bar. ARC remembers
+the view per character. Switching keeps the same players, order, selection
+and scroll position within the available range.
+
+- **Raid overview** shows the full table with WoW role, specialization and
+  buff icons. Only findings with a nonzero count appear above the roster.
+  Click a category to jump to a player. Click again to cycle through matches.
+  **Soon** counts players with expiring food or flasks once each.
+- **Before pull** keeps all players visible and gives a short reason next to
+  each name. The four raid buffs move above the table. Each fraction counts
+  players with the buff among players with available aura data. Hover for
+  sources, missing names and the unverified count. Click to jump to the
+  first confirmed missing player. A question mark means no verified data.
+
+Click a player to pin their details below the list. Hover the detail strip
+for the full list if it overflows. Click the same player again to clear
+the selection. Closing the window also clears the selection.
+
 The top banner combines raid-setup validation with the overall pull verdict:
 
 - **READY TO PULL** — every currently available required check passed.
@@ -47,20 +65,21 @@ The top banner combines raid-setup validation with the overall pull verdict:
   unavailable or still being collected.
 
 Offline, dead and AFK players block the pull verdict. A confirmed mismatch
-with your configured raid settings appears first and blocks the pull. If
+with your configured raid settings appears beside the verdict and blocks the pull. If
 the requested setup cannot be verified, the check stays incomplete. ARC
 does not count unavailable aura data as a missing flask or food.
 
-The roster shows ready state, role, specialization, consumables, raid buffs,
-gear, talents, class readiness, Healthstones and ARC client state. Hover a row
-for details. Right-click a row for **Whisper**, **Inspect**, **ARC Check** and
+The RC icon records the player's answer. A player can answer Ready and still
+have a red stripe for a confirmed problem. Amber marks incomplete checks and
+grey marks unavailable data. Hover a row for details including gear, talents,
+class readiness and Healthstones. Right-click for **Whisper**, **Inspect**, **ARC Check** and
 **Remind**. Reminder messages include only confirmed personal issues and omit
 unavailable data. The row tooltip also shows aura, gear and ARC-report ages;
 unavailable timestamps are omitted rather than implying fresh data.
 
 The 25-player roster scrolls and caps its height to the current screen and ARC
-scale. The footer shows verified gear checks out of the roster total, with
-separate counts for waiting, unavailable and unverified players.
+scale. The footer shows ARC adoption and a progress bar for completed gear
+checks, with separate counts for waiting, unavailable and unverified players.
 Hover the Stam, Stat, Crit or Mast header to see the
 detected source of that raid buff.
 
@@ -271,7 +290,7 @@ See [Session reports](SESSION_REPORT.md) for exact timing and caveats.
 | `/arc session end` | Finish and save the active session |
 | `/arc help` | Print the command list |
 
-Most settings are stored account-wide in `ARC_DB`. Language and chat columns
+Most settings are stored account-wide in `ARC_DB`. Language, roster view and chat columns
 are stored per character in `ARC_CharDB`. Automatic follows a supported game-client
 locale and otherwise uses English; English (`enGB` and `enUS`), Slovak and
 Czech are available. Updates migrate older account settings in place and

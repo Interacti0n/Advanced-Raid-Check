@@ -12,6 +12,7 @@ answering ready checks automatically.
 - talents, class self-buffs, tank stance, pets, Growl and Healthstone checks
 - a clear **READY TO PULL**, **NOT READY** or **CHECK INCOMPLETE** verdict
 - standalone **ARC Check** for a targeted player, even outside your group
+- [Raid overview and Before pull](docs/USER_GUIDE.md#main-window) with clickable issue counts and player details
 - raid reports with attendance, deaths, failed ready checks, trash inactivity and loot
 - English, Slovak and Czech interface with a per-character language choice
 - adjustable main-window opacity, a temporary 10-player demo roster and automatic optional ElvUI styling

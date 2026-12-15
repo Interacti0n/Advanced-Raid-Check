@@ -1459,6 +1459,7 @@ function ARC:GetRaidSetupStatus()
     if #problems > 0 then return L("! RAID SETUP MISMATCH") .. "\n" .. table.concat(problems, "  |  ") .. (#unknown > 0 and ("  |  " .. table.concat(unknown, ", ")) or ""), "bad" end
     if #unknown > 0 then return L("RAID SETUP UNVERIFIED") .. "\n" .. table.concat(unknown, "  |  "), "warn" end
     if settings.difficulty == 0 and settings.loot == "any" then return L("RAID SETUP NOT CONFIGURED\nClick here to choose the expected raid mode and loot method"), "warn" end
-    return L("Raid setup OK") .. ((settings.difficulty == 0 or settings.loot == "any") and L(" (selected checks only)") or "") ..
-        "\n" .. L(self.RAID_DIFFICULTIES[difficulty] or "Unknown mode") .. "  |  " .. L(self.LOOT_METHODS[loot] or "Unknown loot") .. "  |  " .. L("Click to configure"), "good"
+    local current = L(self.RAID_DIFFICULTIES[difficulty] or "Unknown mode") .. "  ·  " .. L(self.LOOT_METHODS[loot] or "Unknown loot")
+    local status = L("Raid setup OK") .. ((settings.difficulty == 0 or settings.loot == "any") and L(" (selected checks only)") or "")
+    return status .. "\n" .. current .. "  |  " .. L("Click to configure"), "good", status .. "\n" .. current
 end

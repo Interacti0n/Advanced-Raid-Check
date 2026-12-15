@@ -34,20 +34,47 @@ end
 -- UI CONSTRUCTION
 --=============================================================================
 
-local ROW_HEIGHT    = 26   -- was 22 - main fix for rows crowding/overlapping
-local HEADER_HEIGHT = 26
-local FOOTER_HEIGHT = 34
-local TOP_OFFSET    = 162  -- ready responses, visible raid setup banner, summary, labels
-local FRAME_WIDTH   = 872  -- includes room for the roster scrollbar
-local ICON_MISSING  = "Interface\\RaidFrame\\ReadyCheck-NotReady"
-local ICON_UNKNOWN  = "Interface\\RaidFrame\\ReadyCheck-Waiting"
+local ROW_HEIGHT, HEADER_HEIGHT, FOOTER_HEIGHT = 26, 24, 76
+local FRAME_WIDTH, BANNER_Y = 872, 44
+local CONTENT_WIDTH = FRAME_WIDTH - 36 -- scroll bar and both margins
+local ICON_READY   = "Interface\\RaidFrame\\ReadyCheck-Ready"
+local ICON_MISSING = "Interface\\RaidFrame\\ReadyCheck-NotReady"
+local ICON_UNKNOWN = "Interface\\RaidFrame\\ReadyCheck-Waiting"
+local BUFF_KEYS = { "sta", "stat", "crit", "mast" }
+local Show = I.SetFrameShown
+
+local function Label(parent, font, align)
+    local fs = parent:CreateFontString(nil, "OVERLAY", font or "GameFontHighlightSmall")
+    fs:SetJustifyH(align or "LEFT")
+    fs:SetWordWrap(false)
+    return fs
+end
+
+local function Band(parent, r,g,b,a)
+    local tex = parent:CreateTexture(nil, "BACKGROUND")
+    tex:SetTexture(1,1,1,1)
+    tex:SetVertexColor(r,g,b,a)
+    return tex
+end
+
+function ARC:GetRosterView()
+    return type(ARC_CharDB) == "table" and ARC_CharDB.rosterView == "pull" and "pull" or "overview"
+end
+
+function ARC:SetRosterView(view)
+    if view ~= "overview" and view ~= "pull" then return false end
+    if type(ARC_CharDB) ~= "table" then ARC_CharDB = {} end
+    ARC_CharDB.rosterView = view
+    if self:IsVisible() then self:Render() end
+    return true
+end
 
 -- Single source of truth for column layout. Both the header labels and the
 -- row widgets are built from this table, so they can no longer drift out of
 -- alignment with each other (that mismatch was the previous version's real
 -- "overlapping rows" bug).
 local COLS = {
-    { key = "ready", label = "",      x = 4,   w = 16,  kind = "icon", iconSize = 14 },
+    { key = "ready", label = "RC",    x = 4,   w = 17,  kind = "icon", iconSize = 15 },
     { key = "role",  label = "",      x = 22,  w = 18,  kind = "icon", iconSize = 18 },
     { key = "spec",  label = "",      x = 42,  w = 18,  kind = "icon", iconSize = 16 },
     { key = "name",  label = "Name",  x = 62,  w = 126, kind = "text", justify = "LEFT" },
@@ -64,7 +91,27 @@ local COLS = {
     { key = "selfBuff", label = "Self", x = 686, w = 50, kind = "text", justify = "CENTER" },
     { key = "hs",    label = "HS",    x = 738, w = 40,  kind = "text", justify = "CENTER" },
     { key = "arc",   label = "ARC",   x = 780, w = 50,  kind = "text", justify = "CENTER" },
+    { key = "reason", label = "Pull readiness", x = 217, w = 394, kind = "text", justify = "LEFT" },
 }
+
+-- The two views share the same rows, click targets and scroll position.
+local PULL_COLUMNS = {
+    ready=true, role=true, spec=true, name=true, reason=true, arc=true,
+    ilvl={x=620,w=76}, dur={x=698,w=80},
+}
+local COLUMN = {}
+for _, col in ipairs(COLS) do COLUMN[col.key] = col end
+
+local function PositionCell(widget, col, pull)
+    local alt = PULL_COLUMNS[col.key]
+    local visible = (pull and alt) or (not pull and col.key ~= "reason")
+    Show(widget, visible)
+    if not visible then return end
+    local pos = pull and type(alt)=="table" and alt or col
+    widget:ClearAllPoints()
+    widget:SetPoint("LEFT", pos.x, 0)
+    widget:SetWidth(pos.w)
+end
 
 --=============================================================================
 -- PER-CATEGORY BUFF SOURCE LIST (column-header tooltips)
@@ -101,9 +148,10 @@ local function BuildCategorySourceLines(key)
     local roster, order = ARC:GetDisplayRoster()
     for _, fullName in ipairs(order) do
         local e = roster[fullName]
-        local buffName = e and e.auraDataAvailable and e[nameField]
-        local sourceName = e and e.auraDataAvailable and e[sourceField]
-        local signature = sourceName and (sourceName .. "\031" .. (buffName or ""))
+        local visible = e and e.online ~= false and e.auraDataAvailable
+        local buffName = visible and e[nameField]
+        local sourceName = visible and e[sourceField]
+        local signature = sourceName and buffName and (sourceName .. "\031" .. buffName)
         if signature and not seen[signature] then
             seen[signature] = true
             local sourceEntry = roster[sourceName]
@@ -123,22 +171,26 @@ local function BuildCategorySourceLines(key)
     return lines
 end
 
-local function AttachHeaderCategoryTooltip(header, col)
-    local hit = CreateFrame("Frame", nil, header)
-    hit:SetPoint("TOPLEFT", col.x, 0)
-    hit:SetSize(col.w, HEADER_HEIGHT)
+local function AttachCategoryTooltip(hit, key)
     hit:EnableMouse(true)
     hit:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_TOP")
-        GameTooltip:AddLine(L(CATEGORY_TITLES[col.key]), 1, 1, 1)
-        local lines = BuildCategorySourceLines(col.key)
+        GameTooltip:ClearLines()
+        GameTooltip:AddLine(L(CATEGORY_TITLES[key]), 1, 1, 1)
+        local lines = BuildCategorySourceLines(key)
         if #lines == 0 then
             GameTooltip:AddLine(L("No source in raid yet"), 0.6, 0.6, 0.6)
-        else
-            for _, line in ipairs(lines) do
-                GameTooltip:AddLine(line.text, line.r, line.g, line.b)
-            end
         end
+        for _, line in ipairs(lines) do GameTooltip:AddLine(line.text, line.r, line.g, line.b) end
+        local roster, order = ARC:GetDisplayRoster()
+        local missing, unknown = {}, 0
+        for _, name in ipairs(order) do
+            local e = roster[name]
+            if e.online == false or not e.auraDataAvailable then unknown = unknown + 1
+            elseif not e[key] then missing[#missing+1] = e.name or name end
+        end
+        if #missing > 0 then GameTooltip:AddLine(L("Missing buff: %s",table.concat(missing,", ")),1,0.65,0.4,true) end
+        if unknown > 0 then GameTooltip:AddLine(L("Unverified players: %d",unknown),0.8,0.8,0.8) end
         GameTooltip:Show()
     end)
     hit:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -146,33 +198,29 @@ end
 
 local function CreateHeader(parent)
     local header = CreateFrame("Frame", nil, parent)
-    header:SetPoint("TOPLEFT", 8, -6)
-    header:SetSize(FRAME_WIDTH - 16, HEADER_HEIGHT)
-    header.labels = {}
-
+    header:SetSize(CONTENT_WIDTH, HEADER_HEIGHT)
+    header.labels, header.hits = {}, {}
+    local bg = Band(header,0.12,0.16,0.19,0.8)
+    bg:SetAllPoints()
     for _, col in ipairs(COLS) do
         if col.label ~= "" then
-            local fs = header:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-            fs:SetPoint("TOPLEFT", col.x, 0)
-            fs:SetWidth(col.w)
-            fs:SetJustifyH("CENTER")
+            local fs = Label(header, "GameFontNormalSmall",col.justify or "CENTER")
             fs:SetText(L(col.label))
-            fs.localeKey = col.label
+            fs.localeKey, fs.column = col.label, col
             header.labels[#header.labels + 1] = fs
         end
         if CATEGORY_TITLES[col.key] then
-            AttachHeaderCategoryTooltip(header, col)
+            local hit = CreateFrame("Frame", nil, header)
+            hit:SetPoint("TOPLEFT", col.x, 0)
+            hit:SetSize(col.w, HEADER_HEIGHT)
+            AttachCategoryTooltip(hit, col.key)
+            header.hits[col.key] = hit
         end
     end
-
-    local line = header:CreateTexture(nil, "ARTWORK")
-    line:SetTexture(1, 1, 1, 1)
-    line:SetVertexColor(1, 1, 1, 0.15)
-    line:SetPoint("BOTTOMLEFT", 0, -2)
-    line:SetPoint("BOTTOMRIGHT", 0, -2)
-    line:SetHeight(1)
-    header.line = line
-
+    header.line = Band(header,0.5,0.8,0.9,0.32)
+    header.line:SetPoint("BOTTOMLEFT")
+    header.line:SetPoint("BOTTOMRIGHT")
+    header.line:SetHeight(1)
     return header
 end
 
@@ -232,9 +280,10 @@ end
 local function SetPresenceIcon(tex, present, icon)
     tex:SetVertexColor(1, 1, 1, 1)
     if tex.backdrop then tex.backdrop:Show() end
-    if present and icon then
-        tex:SetTexture(icon)
-        tex:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    if present then
+        tex:SetTexture(icon or ICON_READY)
+        if icon then tex:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        else tex:SetTexCoord(0, 1, 0, 1) end
         tex:SetDesaturated(false)
         tex:SetAlpha(1)
     else
@@ -283,8 +332,12 @@ local function GetEntryVisualState(e)
     return "normal"
 end
 
-local function ApplyRowVisualState(row, e, index)
+local function ApplyRowVisualState(row, e, index, result)
     local state = GetEntryVisualState(e)
+    Show(row.stripe, result ~= "good")
+    if result == "bad" then row.stripe:SetVertexColor(1,0.29,0.26,1)
+    elseif state == "range" then row.stripe:SetVertexColor(0.7,0.75,0.8,1)
+    else row.stripe:SetVertexColor(1,0.76,0.24,1) end
     row:SetAlpha(1)
     if state == "offline" then
         row.bg:SetVertexColor(0.35, 0.35, 0.35, 0.22)
@@ -301,8 +354,10 @@ local function ApplyRowVisualState(row, e, index)
     elseif state == "waiting" then
         row.bg:SetVertexColor(1, 0.72, 0.08, 0.16)
         row:SetAlpha(0.92)
+    elseif result == "bad" then
+        row.bg:SetVertexColor(1, 0.28, 0.24, 0.065)
     elseif index % 2 == 0 then
-        row.bg:SetVertexColor(1, 1, 1, 0.03)
+        row.bg:SetVertexColor(1, 1, 1, 0.035)
     else
         row.bg:SetVertexColor(1, 1, 1, 0)
     end
@@ -439,37 +494,37 @@ local function AddGearTooltip(e)
     if gear.issueCount == 0 and gear.auditComplete then
         GameTooltip:AddLine(L("No issues found under ARC gear rules"), 0.2, 1, 0.2)
     end
-    if gear.missingGems > 0 then
+    if (gear.missingGems or 0) > 0 then
         GameTooltip:AddLine(L("Missing gems: %d (%s)", gear.missingGems,
             LocalizedList(gear.missingGemSlots)), 1, 0.25, 0.25, true)
     end
-    if #gear.missingEnchants > 0 then
+    if #(gear.missingEnchants or {}) > 0 then
         GameTooltip:AddLine(L("Missing enchants: %s", LocalizedList(gear.missingEnchants)), 1, 0.25, 0.25, true)
     end
     for _, text in ipairs(gear.badGems or {}) do GameTooltip:AddLine(D(text), 1, 0.35, 0.2, true) end
     for _, text in ipairs(gear.badEnchants or {}) do GameTooltip:AddLine(D(text), 1, 0.35, 0.2, true) end
     for _, text in ipairs(gear.professionIssues or {}) do GameTooltip:AddLine(D(text), 1, 0.35, 0.2, true) end
     for _, text in ipairs(gear.unverified or {}) do GameTooltip:AddLine(L("Unverified: %s", D(text)), 1, 0.78, 0.2, true) end
-    if #gear.wrongPrimary > 0 then
+    if #(gear.wrongPrimary or {}) > 0 then
         GameTooltip:AddLine(L("Wrong primary stat (expected %s):", gear.expectedPrimary or "?"), 1, 0.35, 0.2)
         for _, text in ipairs(gear.wrongPrimary) do
             GameTooltip:AddLine("  " .. D(text), 1, 0.5, 0.35, true)
         end
     end
-    if #gear.lowItems > 0 then
+    if #(gear.lowItems or {}) > 0 then
         GameTooltip:AddLine(L("Items below %d:", minLevel), 1, 0.35, 0.2)
         for _, item in ipairs(gear.lowItems) do
             GameTooltip:AddLine(string.format("  %s: %s (iLvl %d)", L(item.label), item.name, item.ilvl), 1, 0.5, 0.35, true)
         end
     end
-    if #gear.missingItems > 0 then
+    if #(gear.missingItems or {}) > 0 then
         GameTooltip:AddLine(L("Empty required slots: %s", LocalizedList(gear.missingItems)), 1, 0.25, 0.25, true)
     end
 end
 
 local function CreateRow(parent, index)
     local row = CreateFrame("Frame", nil, parent)
-    row:SetSize(FRAME_WIDTH - 16, ROW_HEIGHT)
+    row:SetSize(CONTENT_WIDTH, ROW_HEIGHT)
 
     row.bg = row:CreateTexture(nil, "BACKGROUND")
     row.bg:SetAllPoints()
@@ -490,6 +545,22 @@ local function CreateRow(parent, index)
     row.divider:SetHeight(1)
     row.divider:SetTexture(1, 1, 1, 0.05)
 
+    row.stripe = Band(row,1,1,1,1)
+    row.stripe:SetDrawLayer("BORDER",1)
+    row.stripe:SetPoint("TOPLEFT",0,-2)
+    row.stripe:SetPoint("BOTTOMLEFT",0,2)
+    row.stripe:SetWidth(3)
+    row.selection = Band(row,0.27,0.84,0.8,0.16)
+    row.selection:SetDrawLayer("BORDER")
+    row.selection:SetAllPoints()
+    row.selection:Hide()
+    row.separators = {}
+    for _, x in ipairs({ 189, 285, 461, 623, 779 }) do
+        local line = Band(row,0.68,0.78,0.85,0.12)
+        line:SetPoint("TOPLEFT",x,0)
+        line:SetSize(1,ROW_HEIGHT)
+        row.separators[x] = line
+    end
     row.icons = {}
     row.textFields = {}
 
@@ -502,19 +573,31 @@ local function CreateRow(parent, index)
             row[col.key] = tex
             row.icons[col.key] = tex
         else
-            local fs = row:CreateFontString(nil, "ARTWORK",
-                col.key == "name" and "GameFontNormalSmall" or "GameFontHighlightSmall")
-            fs:SetPoint("LEFT", col.x, 0)
-            fs:SetWidth(col.w)
-            fs:SetJustifyH(col.justify or "CENTER")
+            local fs = Label(row, col.key == "name" and "GameFontNormalSmall" or "GameFontHighlightSmall", col.justify)
+            fs.column = col
             row[col.key] = fs
             row.textFields[#row.textFields + 1] = fs
         end
     end
 
+    row.passes = {}
+    for _, key in ipairs({"gear","tal","selfBuff","hs"}) do
+        local mark = row:CreateTexture(nil,"OVERLAY")
+        mark:SetPoint("CENTER",row[key],"CENTER")
+        mark:SetSize(14,14)
+        mark:SetTexture(ICON_READY)
+        mark:SetAlpha(0.82)
+        mark:Hide()
+        row.passes[key],row[key].passMark = mark,mark
+    end
+    row.result = row:CreateTexture(nil,"OVERLAY")
+    row.result:SetSize(15,15)
+    row.result:SetPoint("LEFT",196,0)
+    row.result:Hide()
+
     local healthHover = CreateFrame("Frame", nil, row)
-    healthHover:SetPoint("TOPLEFT", row, "TOPLEFT", 780, 0)
-    healthHover:SetSize(50, ROW_HEIGHT)
+    healthHover:SetPoint("TOPLEFT", row, "TOPLEFT", COLUMN.arc.x, 0)
+    healthHover:SetSize(COLUMN.arc.w, ROW_HEIGHT)
     healthHover:EnableMouse(true)
     row.healthHover = healthHover
     healthHover:SetScript("OnEnter", function(self)
@@ -656,28 +739,27 @@ local function CreateRow(parent, index)
         GameTooltip:Show()
     end)
     row:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    row:SetScript("OnMouseUp", function(self, button)
-        if button ~= "RightButton" then return end
-        if not self.fullName then return end
-        local e = ARC:GetDisplayEntry(self.fullName)
+    local function RowClick(_, button)
+        local e = row.fullName and ARC:GetDisplayEntry(row.fullName)
         if not e then return end
-        if e.demo then return end
         GameTooltip:Hide()
-        EasyMenu(BuildPlayerMenu(e), ARCRowDropDown, "cursor", 0, 0, "MENU")
-    end)
+        if button == "LeftButton" then
+            ARC:SelectRosterPlayer(row.fullName)
+        elseif button == "RightButton" and not e.demo then
+            EasyMenu(BuildPlayerMenu(e), ARCRowDropDown, "cursor", 0, 0, "MENU")
+        end
+    end
+    row:SetScript("OnMouseUp",RowClick)
+    healthHover:SetScript("OnMouseUp",RowClick)
 
     return row
 end
 
--- Plain (non-ElvUI) window skin: a solid backdrop at ~70% opacity so the
--- roster is easy to read against any background. This is applied as the
--- baseline every time the frame is built, so the window ALWAYS has a
--- visible background even if ElvUI skinning below fails partway through.
 local BACKDROP_INFO = {
-    bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
-    edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
-    tile = true, tileSize = 32, edgeSize = 32,
-    insets = { left = 11, right = 11, top = 11, bottom = 11 },
+    bgFile = "Interface\\Buttons\\WHITE8X8",
+    edgeFile = "Interface\\Buttons\\WHITE8X8",
+    tile = false, edgeSize = 1,
+    insets = { left=1, right=1, top=1, bottom=1 },
 }
 
 function ARC:GetWindowOpacity()
@@ -710,7 +792,7 @@ local function ApplyDefaultSkin(f)
     if not f.SetBackdrop then return end
     f:SetBackdrop(BACKDROP_INFO)
     f:SetBackdropColor(0, 0, 0, ARC:GetWindowOpacity())
-    f:SetBackdropBorderColor(1, 1, 1, 1)   -- fully opaque border
+    f:SetBackdropBorderColor(0.23,0.29,0.32,1)
 end
 
 local ELVUI_BORDERED_ICONS = { "ready", "role", "spec", "flask", "food", "sta", "stat", "crit", "mast" }
@@ -821,9 +903,9 @@ function ARC:TrySkinElvUI()
     if f.title then
         f.title:SetTextColor(value[1] or 1, value[2] or 0.82, value[3] or 0)
     end
-    ApplyElvUIFont(f.summary, E, 11)
-    if f.raidBanner then ApplyElvUIFont(f.raidBanner.label, E, 12) end
-    ApplyElvUIFont(f.hint, E, 10)
+    for _, label in ipairs(f.smallLabels) do ApplyElvUIFont(label,E,11) end
+    ApplyElvUIFont(f.raidBanner.label, E, 13)
+    ApplyElvUIFont(f.detail.text, E, 12)
     if f.header then
         for _, fontString in ipairs(f.header.labels or {}) do
             ApplyElvUIFont(fontString, E, 11)
@@ -834,7 +916,7 @@ function ARC:TrySkinElvUI()
     if f.closeButton and S and S.HandleCloseButton then
         pcall(S.HandleCloseButton, S, f.closeButton)
     end
-    for _, button in ipairs({ f.announce, f.sessionButton, f.readyYes, f.readyNo }) do
+    for _, button in ipairs({ f.announce, f.sessionButton, f.readyYes, f.readyNo, f.views.overview, f.views.pull }) do
         if S and S.HandleButton then pcall(S.HandleButton, S, button) end
         if button.GetFontString then ApplyElvUIFont(button:GetFontString(), E, 11) end
     end
@@ -851,7 +933,7 @@ function ARC:TrySkinElvUI()
 end
 
 function ARC:CanRespondReadyCheck()
-    if not self.readyCheckActive or self.readyCheckResponded or not ConfirmReadyCheck or not GetReadyCheckStatus then return false end
+    if self.demoRoster or not self.readyCheckActive or self.readyCheckResponded or not ConfirmReadyCheck or not GetReadyCheckStatus then return false end
     if self.readyCheckExpiresAt and GetTime() >= self.readyCheckExpiresAt then return false end
     local seconds = GetReadyCheckSecondsLeft()
     if seconds ~= nil and seconds <= 0 then return false end
@@ -861,8 +943,10 @@ end
 function ARC:UpdateReadyButtons()
     local f = self.frame
     if not f or not f.readyYes then return end
+    local canReply = self:CanRespondReadyCheck()
     for _, button in ipairs({ f.readyYes, f.readyNo }) do
-        if self:CanRespondReadyCheck() then button:Enable() else button:Disable() end
+        if canReply then button:Enable() else button:Disable() end
+        Show(button.accent,canReply)
     end
 end
 
@@ -1000,6 +1084,132 @@ function ARC:ClearDemoRoster()
     return true
 end
 
+local SIGNALS = {
+    {"offline","Offline"}, {"dead","Dead"}, {"afk","AFK"},
+    {"flask","Flask","Interface\\Icons\\INV_Alchemy_EndlessFlask_06"},
+    {"food","Food","Interface\\Icons\\INV_Misc_Food_100_HardCheese"},
+    {"soon","Soon",ICON_UNKNOWN}, {"gear","Gear","Interface\\Icons\\INV_Chest_Plate04"},
+    {"tal","Talents"}, {"selfBuff","Self"}, {"hs","HS","Interface\\Icons\\INV_Stone_04"},
+    {"range","Unavailable",ICON_UNKNOWN},
+}
+
+local function Small(f, parent, align)
+    local fs = Label(parent, "GameFontHighlightSmall", align)
+    f.smallLabels[#f.smallLabels+1] = fs
+    return fs
+end
+
+local function SummaryItem(f, icon)
+    local item = CreateFrame("Button",nil,f.summary)
+    item:SetHeight(24)
+    item:SetHighlightTexture("Interface\\Buttons\\UI-Listbox-Highlight2")
+    item.icon = item:CreateTexture(nil,"OVERLAY")
+    item.icon:SetSize(16,16)
+    item.icon:SetPoint("LEFT",5,0)
+    item.icon:SetTexture(icon or ICON_MISSING)
+    item.label = Small(f,item)
+    item.label:SetPoint("LEFT",item.icon,"RIGHT",5,0)
+    item:Hide()
+    return item
+end
+
+local function CreateSummary(f)
+    f.summary = CreateFrame("Frame",nil,f)
+    f.summary:SetWidth(FRAME_WIDTH-24)
+    f.signals, f.buffCoverage = {}, {}
+    for _, spec in ipairs(SIGNALS) do
+        local item = SummaryItem(f,spec[3])
+        item.names = {}
+        f.signals[spec[1]] = item
+        item:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self,"ANCHOR_TOP")
+            GameTooltip:ClearLines()
+            GameTooltip:AddLine(self.label:GetText(),1,1,1)
+            for _, name in ipairs(self.names) do
+                local e = ARC:GetDisplayEntry(name)
+                if e then GameTooltip:AddLine(e.name or name, ClassColor(e.class)) end
+            end
+            GameTooltip:AddLine(L("Click to jump to the next player."),0.7,0.8,0.9)
+            GameTooltip:Show()
+        end)
+        item:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        item:SetScript("OnClick", function(self)
+            GameTooltip:Hide()
+            local nextName = self.names[1]
+            for i, name in ipairs(self.names) do
+                if f.selectedName == name then nextName = self.names[i+1] or nextName; break end
+            end
+            if nextName then ARC:SelectRosterPlayer(nextName,true) end
+        end)
+    end
+    for i, key in ipairs(BUFF_KEYS) do
+        local item = SummaryItem(f)
+        item:SetSize(132,24)
+        item:SetPoint("TOPLEFT",(i-1)*136,0)
+        AttachCategoryTooltip(item,key)
+        item:SetScript("OnClick",function(self)
+            if self.firstMissing then ARC:SelectRosterPlayer(self.firstMissing,true) end
+        end)
+        f.buffCoverage[key] = item
+    end
+    f.noIssues = Small(f,f.summary)
+    f.noIssues:SetPoint("LEFT",5,0)
+    f.noIssues:SetTextColor(0.65,0.77,0.79)
+    f.answers = Small(f,f.summary,"RIGHT")
+    f.answers:SetPoint("RIGHT",-4,0)
+    f.answers:SetWidth(214)
+    f.answers:SetTextColor(0.83,0.86,0.91)
+end
+
+local function CreateFooter(f)
+    local detail = CreateFrame("Frame",nil,f)
+    f.detail = detail
+    detail:SetPoint("BOTTOMLEFT",9,39)
+    detail:SetPoint("BOTTOMRIGHT",-9,39)
+    detail:SetHeight(35)
+    local bg = Band(detail,0.21,0.29,0.34,0.45)
+    bg:SetAllPoints()
+    detail.icon = detail:CreateTexture(nil,"OVERLAY")
+    detail.icon:SetSize(17,17)
+    detail.icon:SetPoint("LEFT",6,0)
+    detail.text = Label(detail)
+    detail.text:SetPoint("LEFT",30,0)
+    detail.text:SetWidth(FRAME_WIDTH-64)
+    detail.text:SetHeight(33)
+    detail.text:SetWordWrap(true)
+    detail:EnableMouse(true)
+    detail.ShowNotes = function(self)
+        if not self.lines then return end
+        GameTooltip:SetOwner(self,"ANCHOR_TOP")
+        GameTooltip:ClearLines()
+        GameTooltip:AddLine(self.name,1,1,1)
+        for _, line in ipairs(self.lines) do GameTooltip:AddLine(line,0.9,0.92,0.95,true) end
+        GameTooltip:Show()
+    end
+    detail:SetScript("OnEnter",detail.ShowNotes)
+    detail:SetScript("OnLeave",function() GameTooltip:Hide() end)
+
+    f.sessionLight = f.sessionButton:CreateTexture(nil,"OVERLAY")
+    f.sessionLight:SetTexture(0.32,0.94,0.75,1)
+    f.sessionLight:SetSize(5,5)
+    f.sessionLight:SetPoint("RIGHT",-7,0)
+    f.progress = Band(f,0.35,0.44,0.49,0.46)
+    f.progress:SetPoint("LEFT",f.sessionButton,"RIGHT",12,0)
+    f.progress:SetSize(74,5)
+    f.fill = f:CreateTexture(nil,"ARTWORK")
+    f.fill:SetTexture(0.32,0.89,0.76,1)
+    f.fill:SetPoint("LEFT",f.progress,"LEFT")
+    f.fill:SetHeight(5)
+    f.hint = Small(f,f)
+    f.hint:SetPoint("LEFT",f.progress,"RIGHT",7,0)
+    f.hint:SetWidth(316)
+    f.hint:SetWordWrap(true)
+    f.clients = Small(f,f,"RIGHT")
+    f.clients:SetPoint("RIGHT",f,"BOTTOMRIGHT",-12,20)
+    f.clients:SetWidth(145)
+    f.clients:SetTextColor(0.54,0.87,0.83)
+end
+
 local function BuildMainFrame()
     -- NOTE: no "BackdropTemplate" here on purpose - that mixin didn't exist
     -- until patch 8.0. On 5.4.8, SetBackdrop is a native Frame method, so a
@@ -1027,12 +1237,37 @@ local function BuildMainFrame()
     -- background, even for one frame or if ElvUI skinning fails.
     ApplyDefaultSkin(f)
 
-    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    title:SetPoint("TOPLEFT", 12, -12)
-    title:SetWidth(430)
-    title:SetJustifyH("LEFT")
-    title:SetText("ARC - " .. ARC.NAME)
+    f.smallLabels = {}
+    local bar = Band(f,0.07,0.1,0.13,0.68)
+    bar:SetPoint("TOPLEFT",1,-1)
+    bar:SetPoint("TOPRIGHT",-1,-1)
+    bar:SetHeight(41)
+    local title = Label(f,"GameFontNormal")
+    title:SetPoint("TOPLEFT",13,-13)
+    title:SetWidth(221)
+    title:SetTextColor(0.4,0.92,0.82)
     f.title = title
+
+    f.views = {}
+    local function ViewButton(key,label,x,width)
+        local button = CreateFrame("Button",nil,f,"UIPanelButtonTemplate")
+        button:SetPoint("TOPLEFT",x,-9)
+        button:SetSize(width,25)
+        button.label = label
+        button.selected = button:CreateTexture(nil,"OVERLAY")
+        button.selected:SetPoint("BOTTOMLEFT",4,0)
+        button.selected:SetPoint("BOTTOMRIGHT",-4,0)
+        button.selected:SetHeight(2)
+        button.selected:SetTexture(0.32,0.94,0.81,1)
+        button:SetScript("OnClick",function() ARC:SetRosterView(key) end)
+        f.views[key] = button
+    end
+    ViewButton("overview","Raid overview",237,124)
+    ViewButton("pull","Before pull",366,103)
+    f.response = Small(f,f,"RIGHT")
+    f.response:SetPoint("TOPLEFT",475,-5)
+    f.response:SetSize(173,32)
+    f.response:SetWordWrap(true)
 
     local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
     close:SetPoint("TOPRIGHT", -4, -4)
@@ -1041,7 +1276,7 @@ local function BuildMainFrame()
 
     f.readyNo = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
     f.readyNo:SetSize(90, 22)
-    f.readyNo:SetPoint("TOPRIGHT", -40, -12)
+    f.readyNo:SetPoint("TOPRIGHT", -40, -11)
     f.readyNo:SetText(L("Not Ready"))
     f.readyNo:SetScript("OnClick", function() ARC:RespondReadyCheck(false) end)
     f.readyNo:Disable()
@@ -1051,68 +1286,92 @@ local function BuildMainFrame()
     f.readyYes:SetText(L("Ready"))
     f.readyYes:SetScript("OnClick", function() ARC:RespondReadyCheck(true) end)
     f.readyYes:Disable()
+    for _, button in ipairs({f.readyYes,f.readyNo}) do
+        local accent = button:CreateTexture(nil,"OVERLAY")
+        accent:SetPoint("BOTTOMLEFT",3,0)
+        accent:SetPoint("BOTTOMRIGHT",-3,0)
+        accent:SetHeight(2)
+        if button == f.readyYes then accent:SetTexture(0.35,0.93,0.76,1)
+        else accent:SetTexture(1,0.46,0.4,1) end
+        accent:Hide()
+        button.accent = accent
+    end
 
     local banner = CreateFrame("Button", nil, f)
-    banner:SetPoint("TOPLEFT", 12, -52)
-    banner:SetPoint("TOPRIGHT", -12, -52)
-    banner:SetHeight(48)
-    banner.bg = banner:CreateTexture(nil, "BACKGROUND")
+    banner:SetPoint("TOPLEFT",10,-BANNER_Y)
+    banner:SetPoint("TOPRIGHT",-10,-BANNER_Y)
+    banner.bg = Band(banner,0,0,0,0)
     banner.bg:SetAllPoints()
-    banner.bg:SetTexture(1, 1, 1, 1)
-    banner.label = banner:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    banner.label:SetPoint("TOPLEFT", 8, -4)
-    banner.label:SetPoint("BOTTOMRIGHT", -8, 4)
-    banner.label:SetJustifyH("LEFT")
+    banner.stripe = banner:CreateTexture(nil,"ARTWORK")
+    banner.stripe:SetTexture(1,1,1,1)
+    banner.stripe:SetPoint("TOPLEFT")
+    banner.stripe:SetPoint("BOTTOMLEFT")
+    banner.stripe:SetWidth(3)
+    banner.icon = banner:CreateTexture(nil,"OVERLAY")
+    banner.icon:SetPoint("LEFT",10,0)
+    banner.icon:SetSize(21,21)
+    banner.label = Label(banner,"GameFontNormal")
+    banner.label:SetPoint("LEFT",39,0)
+    banner.label:SetWidth(434)
     banner.label:SetWordWrap(true)
+    banner.setup = Small(f,banner,"RIGHT")
+    banner.setup:SetPoint("RIGHT",-12,0)
+    banner.setup:SetWidth(353)
+    banner.setup:SetWordWrap(true)
     banner:SetScript("OnClick", function() ARC:OpenRaidOptions() end)
+    banner:SetScript("OnEnter",function(self)
+        GameTooltip:SetOwner(self,"ANCHOR_TOP")
+        GameTooltip:ClearLines()
+        GameTooltip:AddLine(L("Raid setup"),1,1,1)
+        GameTooltip:AddLine(self.setupText or "",0.8,0.85,0.88,true)
+        GameTooltip:Show()
+    end)
+    banner:SetScript("OnLeave",function() GameTooltip:Hide() end)
     f.raidBanner = banner
-
-    local summary = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    summary:SetPoint("TOPLEFT", 12, -110)
-    summary:SetPoint("TOPRIGHT", -12, -110)
-    summary:SetJustifyH("LEFT")
-    summary:SetWordWrap(true)
-    f.summary = summary
+    CreateSummary(f)
 
     local scroll = CreateFrame("ScrollFrame", "ARCMainRosterScrollFrame", f, "UIPanelScrollFrameTemplate")
-    scroll:SetPoint("TOPLEFT", 8, -TOP_OFFSET)
+    scroll:SetPoint("TOPLEFT", 8, -134)
     scroll:SetPoint("BOTTOMRIGHT", -28, FOOTER_HEIGHT)
     local rowsContainer = CreateFrame("Frame", nil, scroll)
-    rowsContainer:SetSize(FRAME_WIDTH - 36, ROW_HEIGHT)
+    rowsContainer:SetSize(CONTENT_WIDTH, ROW_HEIGHT)
     scroll:SetScrollChild(rowsContainer)
     f.rosterScroll = scroll
     f.rowsContainer = rowsContainer
 
     f.header = CreateHeader(f)
-    f.header:SetPoint("TOPLEFT", 8, -132)
+    f.header:SetPoint("TOPLEFT", 8, -108)
 
     f.announce = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    f.announce:SetSize(150, 20)
+    f.announce:SetSize(148, 23)
     f.announce:SetPoint("BOTTOMLEFT", 10, 8)
     f.announce:SetText(L("Announce Missing"))
     f.announce:SetScript("OnClick", function() ARC:AnnounceMissing() end)
 
     f.sessionButton = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    f.sessionButton:SetSize(130, 20)
+    f.sessionButton:SetSize(136, 23)
     f.sessionButton:SetPoint("LEFT", f.announce, "RIGHT", 8, 0)
     f.sessionButton:SetText(L("Session Report"))
     f.sessionButton:SetScript("OnClick", function()
         if ARC.ShowSessionReport then ARC:ShowSessionReport() end
     end)
 
-    local hint = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    hint:SetPoint("BOTTOMRIGHT", -10, 10)
-    hint:SetText(L("Inspect: %d/%d%s  |  /arc help", 0, 0, ""))
-    f.hint = hint
+    CreateFooter(f)
 
     f.rows = {}
     if ARC.RegisterLocaleRefresh then ARC:RegisterLocaleRefresh(f, function()
         f.readyNo:SetText(L("Not Ready"))
         f.readyYes:SetText(L("Ready"))
         f.announce:SetText(L("Announce Missing"))
+        f.view = nil -- retranslate both view buttons and rebuild the visible header
         for _, label in ipairs(f.header.labels or {}) do label:SetText(L(label.localeKey)) end
     end) end
     f:HookScript("OnHide", function()
+        -- A new ready check may reuse the same names in a different group.
+        -- Only changing views within the open window keeps the selection.
+        f.selectedName, f.checks = nil, nil
+        f.detail.name, f.detail.lines = nil, nil
+        f.rosterScroll:SetVerticalScroll(0)
         wipe(ARC.inspectQueue)
         if ARC.inspectRequest and ARC.inspectRequest.kind == "raid" and not ARC.inspectRequest.startedAt then
             ARC.inspectRequest = nil
@@ -1153,6 +1412,7 @@ end
 local function FormatGear(e)
     if e.gearChanged and not e.gear then return "?" end
     if not e.gear or not e.gear.scanned then return "..." end
+    if not e.gear.issueCount then return "?" end
     if e.gear.issueCount == 0 then return e.gear.auditComplete and "OK" or "?" end
     return "!" .. e.gear.issueCount
 end
@@ -1169,43 +1429,47 @@ local function FormatPlayerName(e, fallbackName)
     return name
 end
 
--- Builds the "(N seconds remaining)" / "(Finished)" suffix on the title bar.
-local function UpdateTitleText()
-    local f = ARC.frame
-    if not f or not f.title then return end
-    local text = "ARC - " .. ARC.NAME
+local function UpdateTitleText(f, total, ready, declined, waiting)
+    local title = "ARC - " .. ARC.NAME
     if ARC.demoRoster then
-        text = text .. L(" (DEMO)")
-    elseif ARC.readyCheckActive then
-        local left = GetReadyCheckSecondsLeft()
-        if left == nil then
-            text = text .. L(" (in progress)")
-        elseif left > 0 then
-            text = text .. L(" (%d seconds remaining)", left)
-        else
-            text = text .. L(" (Finished)")
-        end
-    elseif ARC.readyCheckFinished then
-        text = text .. L(" (Finished)")
+        title = "ARC" .. L(" (DEMO)")
+    elseif IsInRaid() and GetInstanceInfo then
+        local ok, instance, kind = pcall(GetInstanceInfo)
+        if ok and kind=="raid" and type(instance)=="string" and instance~="" then title = "ARC  ·  " .. instance end
     end
-    f.title:SetText(text)
+    f.title:SetText(title)
+    local answers = {}
+    if declined > 0 then answers[#answers+1] = "|cffff9387"..L("Not ready: %d",declined).."|r" end
+    if waiting > 0 then answers[#answers+1] = "|cffffce72"..L("Waiting: %d",waiting).."|r" end
+    f.answers:SetText(table.concat(answers,"  ·  "))
+    local text = L("Ready: %d/%d",ready,total)
+    if not ARC.demoRoster then
+        if ARC.readyCheckActive then
+            local left = GetReadyCheckSecondsLeft()
+            text = text .. "|cffffce72" .. (left and ("  ·  "..left.."s") or L(" (in progress)")) .. "|r"
+        elseif ARC.readyCheckFinished then text = text .. L(" (Finished)")
+        else text = L("Players: %d",total) end
+    end
+    f.response:SetText(text)
 end
 
 local function ReadinessCell(widget, text, tone)
     widget:SetText(text)
-    if text == "-" then widget:SetTextColor(0.55, 0.55, 0.55)
+    Show(widget.passMark,text=="OK")
+    Show(widget,text~="OK")
+    if text == "-" or text == "..." then widget:SetTextColor(0.55, 0.55, 0.55)
     elseif tone == "bad" then widget:SetTextColor(1, 0.25, 0.25)
     elseif tone == "warn" then widget:SetTextColor(1, 0.78, 0.2)
-    else widget:SetTextColor(0.2, 1, 0.2) end
+    else widget:SetTextColor(0.53, 0.79, 0.72) end
 end
 
 local function ReviewEntry(e, group)
     local check = {}
-    check.flask = ARC:GetConsumableStatus(e, "flask")
-    check.food = ARC:GetConsumableStatus(e, "food")
-    check.talent, check.talTone = ARC:GetTalentStatus(e)
-    check.buff, check.buffTone = ARC:GetSelfBuffStatus(e)
-    check.stone, check.stoneTone = ARC:GetHealthstoneStatus(e, group)
+    check.flask, check.flaskLeft, check.expected = ARC:GetConsumableStatus(e, "flask")
+    check.food, check.foodLeft = ARC:GetConsumableStatus(e, "food")
+    check.talent, check.talTone, check.talDetails = ARC:GetTalentStatus(e)
+    check.buff, check.buffTone, check.buffDetails = ARC:GetSelfBuffStatus(e)
+    check.stone, check.stoneTone, check.stoneDetail = ARC:GetHealthstoneStatus(e, group)
     return check
 end
 
@@ -1220,7 +1484,7 @@ function ARC:GetPlayerReadinessState(e, check)
     if e.gear and e.gear.scanned and (e.gear.issueCount or 0) > 0 then return "bad" end
     if check.talTone == "bad" or check.buffTone == "bad" or check.stoneTone == "bad" then return "bad" end
 
-    if self.readyCheckActive and (e.ready == nil or e.ready == "waiting") then return "warn" end
+    if (self.readyCheckActive or e.demo) and (e.ready == nil or e.ready == "waiting") then return "warn" end
     if flaskStatus == "unknown" or foodStatus == "unknown" then return "warn" end
     if not e.gear or not e.gear.scanned or e.gear.validationPending or not e.gear.auditComplete then return "warn" end
     if check.talTone == "warn" or check.buffTone == "warn" or check.stoneTone == "warn" then return "warn" end
@@ -1233,7 +1497,8 @@ function ARC:GetRaidReadinessVerdict(checks, setupTone)
     local group = not checks and self:HealthstoneGroup()
     local bad, unknown = 0, 0
     for _, name in ipairs(order) do
-        local state = self:GetPlayerReadinessState(roster[name], checks and checks[name] or ReviewEntry(roster[name], group))
+        local check = checks and checks[name] or ReviewEntry(roster[name], group)
+        local state = check.state or self:GetPlayerReadinessState(roster[name],check)
         if state == "bad" then bad = bad + 1
         elseif state == "warn" then unknown = unknown + 1 end
     end
@@ -1252,7 +1517,152 @@ function ARC:GetRaidReadinessVerdict(checks, setupTone)
     return L("READY TO PULL - all verified checks passed"), "good", 0, 0
 end
 
-local function DrawRosterRow(row, name, e, i, check, versionState)
+local function AppendGearNotes(notes, gear)
+    local before = #notes
+    if (gear.missingGems or 0) > 0 then
+        notes[#notes+1] = L("Missing gems: %d (%s)",gear.missingGems,LocalizedList(gear.missingGemSlots))
+    end
+    if #(gear.missingEnchants or {}) > 0 then
+        notes[#notes+1] = L("Missing enchants: %s",LocalizedList(gear.missingEnchants))
+    end
+    for _, key in ipairs({"badGems","badEnchants","professionIssues"}) do
+        for _, text in ipairs(gear[key] or {}) do notes[#notes+1] = D(text) end
+    end
+    if #(gear.wrongPrimary or {}) > 0 then
+        notes[#notes+1] = L("Wrong primary stat (expected %s):",gear.expectedPrimary or "?").." "..LocalizedList(gear.wrongPrimary)
+    end
+    for _, item in ipairs(gear.lowItems or {}) do
+        notes[#notes+1] = L(item.label) .. " - " .. item.name .. " (iLvl " .. item.ilvl .. ")"
+    end
+    if #(gear.missingItems or {}) > 0 then
+        notes[#notes+1] = L("Empty required slots: %s",LocalizedList(gear.missingItems))
+    end
+    if #notes == before then notes[#notes+1] = L("Gear issues: %d",gear.issueCount) end
+end
+
+-- Compact text and the selected player's detail both use this render's checks.
+-- Always put confirmed findings ahead of missing information.
+local function BuffTime(key, seconds)
+    local left = math.max(0,math.ceil(seconds or 0))
+    return L(key) .. string.format(" %d:%02d", math.floor(left/60),left%60)
+end
+
+local function PlayerNotes(e, check, detailed)
+    if e.online == false then return {L("Offline")} end
+    local notes = {}
+    if e.dead then notes[#notes+1] = L("Dead or ghost") end
+    if e.afk then notes[#notes+1] = "AFK" end
+    if e.ready == "notready" then notes[#notes+1] = L("Not Ready") end
+    if check.flask == "missing" then notes[#notes+1] = L("Missing flask")
+    elseif check.flask == "wrong" then
+        notes[#notes+1] = detailed and L("Wrong main-stat flask: %s; expected %s",e.flaskStat,check.expected) or L("Wrong flask")
+    elseif check.flask == "expiring" then
+        notes[#notes+1] = BuffTime("Flask",check.flaskLeft)
+    end
+    if check.food == "missing" then notes[#notes+1] = L("Missing food")
+    elseif check.food == "expiring" then notes[#notes+1] = BuffTime("Food",check.foodLeft) end
+    local gear = e.gear
+    if gear and gear.scanned and (gear.issueCount or 0)>0 then
+        if detailed then AppendGearNotes(notes,gear)
+        else notes[#notes+1] = L("Gear issues: %d",gear.issueCount) end
+    end
+    if check.talTone=="bad" then
+        notes[#notes+1] = detailed and LocalizedList(check.talDetails) or (L("Talents").." "..check.talent)
+    end
+    if check.buffTone=="bad" then
+        notes[#notes+1] = detailed and LocalizedList(check.buffDetails) or (L("Self").." "..check.buff)
+    end
+    if check.stoneTone=="bad" then notes[#notes+1] = detailed and D(check.stoneDetail) or L("Missing Healthstone") end
+    if detailed or #notes == 0 then
+        if (ARC.readyCheckActive or e.demo) and (not e.ready or e.ready == "waiting") then
+            notes[#notes+1] = L("Waiting for ready check")
+        end
+        local range = GetEntryVisualState(e)=="range" and e.inspectable==false
+        if range then notes[#notes+1] = L("Out of range")
+        elseif not e.auraDataAvailable then notes[#notes+1] = L("Buffs unverified") end
+        if range and not detailed then return notes end
+        if not range and (not gear or not gear.scanned or gear.validationPending) then
+            notes[#notes+1] = L("Waiting for inspect data")
+        elseif gear and gear.scanned and not gear.auditComplete then
+            notes[#notes+1] = L("Gear unverified")
+        end
+        if check.talTone == "warn" then notes[#notes+1] = L("Talents") .. " ?" end
+        if check.buffTone == "warn" then notes[#notes+1] = L("Self") .. " ?" end
+        if check.stoneTone == "warn" then notes[#notes+1] = "HS ?" end
+    end
+    if #notes == 0 then
+        if detailed and e.specName then notes[#notes+1] = e.specName end
+        notes[#notes+1] = L("Checks passed")
+    end
+    return notes
+end
+
+local function FormatNotes(notes,maxNotes)
+    if #notes <= maxNotes then return table.concat(notes,"  ·  ") end
+    return table.concat(notes,"  ·  ",1,maxNotes) .. "  +" .. (#notes-maxNotes)
+end
+
+local function StateIcon(state)
+    return state=="bad" and ICON_MISSING or state=="warn" and ICON_UNKNOWN or ICON_READY
+end
+
+local function UpdateDetail(f)
+    local detail, name = f.detail, f.selectedName
+    local hovered = GameTooltip.IsOwned and GameTooltip:IsOwned(detail) and GameTooltip:IsShown()
+    local e = name and ARC:GetDisplayEntry(name)
+    local check = name and f.checks and f.checks[name]
+    if not e or not check then
+        if hovered then GameTooltip:Hide() end
+        f.selectedName,detail.name,detail.lines = nil,nil,nil
+        detail.icon:Hide()
+        detail.text:SetTextColor(0.75,0.8,0.84)
+        detail.text:SetText(L("Click a player for details. Right-click for actions."))
+        return
+    end
+    detail.icon:SetTexture(StateIcon(check.state))
+    detail.icon:Show()
+    detail.name, detail.lines = e.name or name, PlayerNotes(e,check,true)
+    detail.text:SetTextColor(0.92,0.95,0.97)
+    detail.text:SetText("|cff66e4ce"..detail.name.."|r  ·  "..FormatNotes(detail.lines,4))
+    if hovered then detail:ShowNotes() end
+end
+
+function ARC:SelectRosterPlayer(name, jump)
+    local f = self.frame
+    if not self:IsVisible() or not f.checks or not f.checks[name] or not self:GetDisplayEntry(name) then return end
+    if f.selectedName == name and not jump then f.selectedName = nil else f.selectedName = name end
+    for i, row in ipairs(f.rows) do
+        local selected = f.selectedName and row.fullName == f.selectedName
+        Show(row.selection,selected)
+        if selected and jump then
+            local scroll = f.rosterScroll
+            local offset = scroll.GetVerticalScroll and scroll:GetVerticalScroll() or 0
+            local top = (i-1)*ROW_HEIGHT
+            if top<offset or top+ROW_HEIGHT>offset+f.visibleRows*ROW_HEIGHT then
+                scroll:SetVerticalScroll(math.min(top,(f.totalRows-f.visibleRows)*ROW_HEIGHT))
+            end
+        end
+    end
+    UpdateDetail(f)
+end
+
+local function SetRowView(row, pull)
+    if row.pull == pull then return end
+    row.pull = pull
+    for _, fs in ipairs(row.textFields) do PositionCell(fs,fs.column,pull) end
+    for key, icon in pairs(row.icons) do
+        if not PULL_COLUMNS[key] then Show(icon,not pull) end
+    end
+    for _, mark in pairs(row.passes) do mark:Hide() end
+    Show(row.result,pull)
+    Show(row.separators[285],not pull)
+    Show(row.separators[461],not pull)
+    row.separators[623]:ClearAllPoints()
+    row.separators[623]:SetPoint("TOPLEFT",pull and 616 or 623,0)
+end
+
+local function DrawRosterRow(row, name, e, i, check, versionState, pull)
+    SetRowView(row,pull)
     row.fullName = name
     row:Show()
     SetReadyIcon(row.ready, e.ready)
@@ -1276,13 +1686,16 @@ local function DrawRosterRow(row, name, e, i, check, versionState)
     row.name:SetText(FormatPlayerName(e, name))
     row.name:SetTextColor(r, g, b)
 
-    if e.auraDataAvailable then
+    if pull then
+        row.result:SetTexture(StateIcon(check.state))
+        row.reason:SetText(FormatNotes(PlayerNotes(e,check,false),3))
+        if check.state == "bad" then row.reason:SetTextColor(1,0.54,0.5)
+        elseif check.state == "warn" then row.reason:SetTextColor(1,0.8,0.4)
+        else row.reason:SetTextColor(0.62,0.76,0.77) end
+    elseif e.online ~= false and e.auraDataAvailable then
         SetConsumableIcon(row.flask, e, "flask", check.flask)
         SetConsumableIcon(row.food, e, "food", check.food)
-        SetPresenceIcon(row.sta, e.sta, e.staIcon or (e.sta and "Interface\\Icons\\Spell_Holy_WordFortitude"))
-        SetPresenceIcon(row.stat, e.stat, e.statIcon or (e.stat and "Interface\\Icons\\Spell_Magic_GreaterBlessingOfKings"))
-        SetPresenceIcon(row.crit, e.crit, e.critIcon or (e.crit and "Interface\\Icons\\Ability_Druid_ChallangingRoar"))
-        SetPresenceIcon(row.mast, e.mast, e.mastIcon or (e.mast and "Interface\\Icons\\Ability_Paladin_SheathofLight"))
+        for _, key in ipairs(BUFF_KEYS) do SetPresenceIcon(row[key], e[key], e[key.."Icon"]) end
     else
         SetUnknownPresenceIcon(row.flask)
         SetUnknownPresenceIcon(row.food)
@@ -1302,149 +1715,245 @@ local function DrawRosterRow(row, name, e, i, check, versionState)
         row.dur:SetTextColor(0.5, 0.5, 0.5)
     end
 
-    row.gear:SetText(FormatGear(e))
-    if e.gear and e.gear.auditComplete and e.gear.issueCount == 0 then
-        row.gear:SetTextColor(0.2, 1, 0.2)
-    elseif e.gear and e.gear.scanned and e.gear.issueCount and e.gear.issueCount > 0 then
-        row.gear:SetTextColor(1, 0.25, 0.25)
-    elseif e.gear and e.gear.scanned then
-        row.gear:SetTextColor(1, 0.78, 0.2)
-    else
-        row.gear:SetTextColor(0.6, 0.6, 0.6)
-    end
-
     if not e.hasARC then row.arc:SetText("-")
     elseif versionState == -1 then row.arc:SetText(L("Old"))
     elseif versionState == 1 then row.arc:SetText(L("New"))
     elseif versionState == nil then row.arc:SetText("?")
     else row.arc:SetText(L("Yes")) end
-    ReadinessCell(row.tal, check.talent, check.talTone)
-    ReadinessCell(row.selfBuff, check.buff, check.buffTone)
-    ReadinessCell(row.hs, check.stone, check.stoneTone)
+    if not pull then
+        local gearText = FormatGear(e)
+        local gearTone = gearText:sub(1,1) == "!" and "bad" or gearText == "?" and "warn" or "good"
+        ReadinessCell(row.gear, gearText, gearTone)
+        ReadinessCell(row.tal, check.talent, check.talTone)
+        ReadinessCell(row.selfBuff, check.buff, check.buffTone)
+        ReadinessCell(row.hs, check.stone, check.stoneTone)
+    end
     local healthTone = ARC:GetConnectionHealth(e)
     if healthTone == "bad" then row.arc:SetTextColor(1, 0.25, 0.25)
     elseif healthTone == "warn" then row.arc:SetTextColor(1, 0.78, 0.2)
     elseif healthTone == "good" then row.arc:SetTextColor(0.2, 1, 0.7)
     else row.arc:SetTextColor(0.5, 0.5, 0.5) end
-    ApplyRowVisualState(row, e, i)
+    ApplyRowVisualState(row, e, i, check.state)
+    Show(row.selection,ARC.frame.selectedName==name)
+end
+
+local function SetView(f, view)
+    f.view = view
+    local pull = view=="pull"
+    for key, button in pairs(f.views) do
+        Show(button.selected,key==view)
+        local text = L(button.label)
+        button:SetText(key==view and ("|cff61e4cf"..text.."|r") or text)
+    end
+    for _, label in ipairs(f.header.labels) do PositionCell(label,label.column,pull) end
+    for _, hit in pairs(f.header.hits) do Show(hit,not pull) end
+    for _, item in pairs(f.buffCoverage) do Show(item,pull) end
+    for _, item in pairs(f.signals) do item:Hide() end
+    f.noIssues:Hide()
+end
+
+local function UpdateBanner(f,checks)
+    local setupText, setupTone, setupShort
+    if ARC.demoRoster then
+        setupText, setupTone = L("DEMO ROSTER - temporary data, not saved"), "neutral"
+    else
+        setupText, setupTone, setupShort = ARC:GetRaidSetupStatus()
+    end
+    local verdict, tone = ARC:GetRaidReadinessVerdict(checks, setupTone)
+    local banner = f.raidBanner
+    banner.setupText = setupText
+    banner.label:SetText(verdict)
+    banner.setup:SetText(setupShort or setupText)
+    if setupTone=="bad" then banner.setup:SetTextColor(1,0.65,0.59)
+    elseif setupTone=="warn" then banner.setup:SetTextColor(1,0.8,0.45)
+    else banner.setup:SetTextColor(0.75,0.84,0.87) end
+    if setupTone=="bad" then tone = "bad"
+    elseif setupTone=="warn" and tone=="good" then tone = "warn" end
+    banner.icon:SetTexture(StateIcon(tone))
+    local r,g,b = 0.39,0.91,0.8
+    if tone=="bad" then
+        banner.bg:SetVertexColor(0.8,0.12,0.12,0.20)
+        r,g,b = 1,0.5,0.45
+    elseif tone=="warn" then
+        banner.bg:SetVertexColor(0.55,0.34,0.02,0.23)
+        r,g,b = 1,0.8,0.38
+    else
+        banner.bg:SetVertexColor(0.08,0.38,0.29,0.25)
+    end
+    banner.stripe:SetVertexColor(r,g,b,1)
+    banner.label:SetTextColor(r,g,b)
+    local height = math.max(42,banner.label:GetStringHeight()+12,banner.setup:GetStringHeight()+12)
+    if banner.currentHeight ~= height then
+        banner:SetHeight(height)
+        banner.currentHeight = height
+    end
+    return height
+end
+
+local function AddSignal(f,key,name,icon)
+    local item = f.signals[key]
+    item.names[#item.names+1] = name
+    if not item.texture then item.texture = icon end
+end
+
+local function CollectIssues(f, name, e, c)
+    if e.online==false then AddSignal(f,"offline",name); return end
+    if e.dead then AddSignal(f,"dead",name) end
+    if e.afk then AddSignal(f,"afk",name) end
+    if c.flask=="missing" or c.flask=="wrong" then AddSignal(f,"flask",name,e.flaskIcon) end
+    if c.food=="missing" then AddSignal(f,"food",name) end
+    if c.flask=="expiring" or c.food=="expiring" then
+        AddSignal(f,"soon",name,c.flask=="expiring" and e.flaskIcon or e.foodIcon)
+    end
+    if e.gear and e.gear.scanned and (e.gear.issueCount or 0)>0 then AddSignal(f,"gear",name) end
+    if c.talTone=="bad" then AddSignal(f,"tal",name) end
+    if c.buffTone=="bad" then AddSignal(f,"selfBuff",name) end
+    if c.stoneTone=="bad" then AddSignal(f,"hs",name) end
+    if GetEntryVisualState(e)=="range" then AddSignal(f,"range",name) end
+end
+
+local function UpdateSummary(f, pull, verified)
+    if pull then
+        for key, item in pairs(f.buffCoverage) do
+            local value = verified>0 and (item.count.."/"..verified) or "?"
+            item.label:SetText(L(COLUMN[key].label) .. "  " .. value)
+            if verified==0 then item.label:SetTextColor(0.64,0.69,0.72)
+            elseif item.count<verified then item.label:SetTextColor(1,0.76,0.32)
+            else item.label:SetTextColor(0.75,0.86,0.85) end
+            item.icon:SetTexture(item.texture or (verified==0 and ICON_UNKNOWN or (item.count>0 and ICON_READY or ICON_MISSING)))
+        end
+        return 24
+    end
+    local x,y = 0,0
+    for _, spec in ipairs(SIGNALS) do
+        local key = spec[1]
+        local item = f.signals[key]
+        local n = #item.names
+        Show(item,n>0)
+        if n>0 then
+            local label = L(spec[2])..": "..n
+            item.label:SetText(label)
+            item.icon:SetTexture(item.texture or spec[3] or ICON_MISSING)
+            if key=="soon" then item.label:SetTextColor(1,0.78,0.32)
+            elseif key=="range" then item.label:SetTextColor(0.75,0.8,0.85)
+            else item.label:SetTextColor(1,0.59,0.52) end
+            local width = 36 + math.ceil(item.label.GetStringWidth and item.label:GetStringWidth() or #label*6)
+            if x+width > 624 then x,y = 0,y+24 end
+            if item.left~=x or item.top~=y or item.itemWidth~=width then
+                item:ClearAllPoints()
+                item:SetPoint("TOPLEFT",x,-y)
+                item:SetWidth(width)
+                item.left,item.top,item.itemWidth = x,y,width
+            end
+            x=x+width
+        end
+    end
+    f.noIssues:SetText(L("No confirmed personal issues"))
+    Show(f.noIssues,x==0)
+    return y+24
+end
+
+local function LayoutRoster(f, bannerHeight, summaryHeight, count)
+    local scale = ARC_DB.scale or 1
+    local height = (GetScreenHeight and GetScreenHeight() or 768)/scale
+    local total = math.max(1,count)
+    if f.lastBanner==bannerHeight and f.lastSummary==summaryHeight and
+        f.totalRows==total and f.lastHeight==height then return end
+    f.lastBanner,f.lastSummary,f.lastHeight = bannerHeight,summaryHeight,height
+    local top = BANNER_Y+bannerHeight+3
+    f.summary:ClearAllPoints()
+    f.summary:SetPoint("TOPLEFT",12,-top)
+    f.summary:SetHeight(summaryHeight)
+    top = top+summaryHeight+3
+    f.header:ClearAllPoints()
+    f.header:SetPoint("TOPLEFT",8,-top)
+    top = top+HEADER_HEIGHT+1
+    f.rosterScroll:ClearAllPoints()
+    f.rosterScroll:SetPoint("TOPLEFT",8,-top)
+    f.rosterScroll:SetPoint("BOTTOMRIGHT",-28,FOOTER_HEIGHT)
+    local visible = math.min(total,25,math.max(1,math.floor((height-top-FOOTER_HEIGHT-40)/ROW_HEIGHT)))
+    f.totalRows, f.visibleRows = total,visible
+    f:SetHeight(top+FOOTER_HEIGHT+visible*ROW_HEIGHT)
+    f.rowsContainer:SetHeight(total*ROW_HEIGHT)
+    local scroll = f.rosterScroll
+    if scroll.GetVerticalScroll then
+        local limit = (total-visible)*ROW_HEIGHT
+        if scroll:GetVerticalScroll()>limit then scroll:SetVerticalScroll(limit) end
+    end
 end
 
 function ARC:Render(changedUnits)
     local f = self.frame
     if not f or not f:IsShown() then return end
-
-    UpdateTitleText()
+    local view = self:GetRosterView()
+    if f.view~=view then SetView(f,view); changedUnits = nil end
+    local pull = view=="pull"
     self:UpdateReadyButtons()
-    if f.sessionButton then
-        f.sessionButton:SetText(L(self.IsSessionActive and self:IsSessionActive() and "Session: ACTIVE" or "Session Report"))
-    end
-    if f.announce then
-        if self.demoRoster then f.announce:Disable() else f.announce:Enable() end
-    end
-    local roster, order = self:GetDisplayRoster()
-    local checks, group = {}, self:HealthstoneGroup()
-    for _, name in ipairs(order) do checks[name] = ReviewEntry(roster[name], group) end
-    local setupText, setupTone
-    if self.demoRoster then
-        setupText, setupTone = L("DEMO ROSTER - temporary data, not saved"), "neutral"
-    else
-        setupText, setupTone = self:GetRaidSetupStatus()
-    end
-    local verdictText, verdictTone = self:GetRaidReadinessVerdict(checks, setupTone)
-    if setupTone == "bad" then f.raidBanner.label:SetText(setupText .. "\n" .. verdictText)
-    else f.raidBanner.label:SetText(verdictText .. "\n" .. setupText) end
-    local bannerTone = (verdictTone == "bad" or setupTone == "bad") and "bad" or
-        ((verdictTone == "warn" or setupTone == "warn") and "warn" or "good")
-    if bannerTone == "bad" then
-        f.raidBanner.bg:SetVertexColor(0.8, 0.04, 0.04, 0.9)
-        f.raidBanner.label:SetTextColor(1, 1, 1)
-    elseif bannerTone == "warn" then
-        f.raidBanner.bg:SetVertexColor(0.55, 0.34, 0.02, 0.8)
-        f.raidBanner.label:SetTextColor(1, 0.9, 0.45)
-    else
-        f.raidBanner.bg:SetVertexColor(0.08, 0.23, 0.19, 0.65)
-        f.raidBanner.label:SetTextColor(0.7, 0.9, 0.8)
-    end
+    local sessionActive = self.IsSessionActive and self:IsSessionActive()
+    Show(f.sessionLight,sessionActive)
+    f.sessionButton:SetText(L(sessionActive and "Session: ACTIVE" or "Session Report"))
+    if self.demoRoster then f.announce:Disable() else f.announce:Enable() end
 
-    local total, ready, missingFlask, missingFood, gearIssues, arcUsers = 0, 0, 0, 0, 0, 0
-    local expiringConsumables, oldArc, inspected, inspectUnavailable = 0, 0, 0, 0
-    local talentIssues, selfBuffIssues, stoneIssues, unverifiedGear = 0, 0, 0, 0
-
-    for i, name in ipairs(order) do
+    local roster,order = self:GetDisplayRoster()
+    local checks,group = {},self:HealthstoneGroup()
+    f.checks = checks
+    local total,ready,declined,pending,verified = #order,0,0,0,0
+    local arcUsers,oldArc,inspected,unavailable,incomplete = 0,0,0,0,0
+    for _, item in pairs(f.signals) do wipe(item.names); item.texture = nil end
+    for _, item in pairs(f.buffCoverage) do item.count,item.texture,item.firstMissing = 0,nil,nil end
+    for i,name in ipairs(order) do
         local e = roster[name]
-        local row = self:EnsureRow(i)
-        local check = checks[name]
-
-        total = total + 1
-        if e.ready == "ready" then ready = ready + 1 end
-        local flaskStatus, foodStatus = check.flask, check.food
-        if flaskStatus == "missing" or flaskStatus == "wrong" then missingFlask = missingFlask + 1
-        elseif flaskStatus == "expiring" then expiringConsumables = expiringConsumables + 1 end
-        if foodStatus == "missing" then missingFood = missingFood + 1
-        elseif foodStatus == "expiring" then expiringConsumables = expiringConsumables + 1 end
-        if e.gear and e.gear.scanned and e.gear.issueCount and e.gear.issueCount > 0 then gearIssues = gearIssues + 1 end
-        if e.gear and e.gear.scanned and not e.gear.validationPending and e.gear.auditComplete then inspected = inspected + 1
-        elseif e.online == false or e.inspectable == false then inspectUnavailable = inspectUnavailable + 1
-        elseif e.gear and e.gear.scanned and not e.gear.validationPending then unverifiedGear = unverifiedGear + 1 end
-        local versionState = e.hasARC and self:CompareVersions(e.arcVersion, self.VERSION)
-        if e.hasARC then
-            arcUsers = arcUsers + 1
-            if versionState == -1 then oldArc = oldArc + 1 end
+        local check = ReviewEntry(e,group)
+        check.state = self:GetPlayerReadinessState(e,check)
+        checks[name] = check
+        if e.ready=="ready" then ready=ready+1
+        elseif e.ready=="notready" then declined=declined+1
+        elseif e.online~=false and (self.readyCheckActive or self.demoRoster) then pending=pending+1 end
+        if not pull then
+            CollectIssues(f,name,e,check)
+        elseif e.online~=false and e.auraDataAvailable then
+            verified=verified+1
+            for key, item in pairs(f.buffCoverage) do
+                if e[key] then
+                    item.count=item.count+1
+                    item.texture = item.texture or e[key.."Icon"]
+                elseif not item.firstMissing then item.firstMissing=name
+                end
+            end
         end
-
-        if check.talTone == "bad" then talentIssues = talentIssues + 1 end
-        if check.buffTone == "bad" then selfBuffIssues = selfBuffIssues + 1 end
-        if check.stoneTone == "bad" then stoneIssues = stoneIssues + 1 end
-        if not changedUnits or row.fullName ~= name or changedUnits[e.unit] then
-            DrawRosterRow(row, name, e, i, check, versionState)
+        local gear = e.gear
+        if gear and gear.scanned and not gear.validationPending and gear.auditComplete then inspected=inspected+1
+        elseif e.online==false or e.inspectable==false then unavailable=unavailable+1
+        elseif gear and gear.scanned and not gear.validationPending then incomplete=incomplete+1 end
+        local version = e.hasARC and self:CompareVersions(e.arcVersion,self.VERSION)
+        if e.hasARC then
+            arcUsers=arcUsers+1
+            if version==-1 then oldArc=oldArc+1 end
+        end
+        local row = self:EnsureRow(i)
+        if not changedUnits or row.fullName~=name or row.pull~=pull or changedUnits[e.unit] then
+            DrawRosterRow(row,name,e,i,check,version,pull)
         end
     end
-
-    for i = #order + 1, #f.rows do
+    for i = total+1,#f.rows do
+        f.rows[i].fullName = nil
         f.rows[i]:Hide()
     end
+    UpdateTitleText(f,total,ready,declined,pending)
+    local bannerHeight = UpdateBanner(f,checks)
+    LayoutRoster(f,bannerHeight,UpdateSummary(f,pull,verified),total)
+    UpdateDetail(f)
 
-    f.summary:SetText(string.format(
-        "|cff55ff55%s|r  |cffff8888%s|r  |cff55ffbbARC: %d/%d|r%s",
-        L("Ready: %d/%d", ready, total),
-        L("Flask: %d  Food: %d  Soon: %d  Gear: %d  Talents: %d  Self: %d  HS: %d",
-            missingFlask, missingFood, expiringConsumables, gearIssues, talentIssues, selfBuffIssues, stoneIssues),
-        arcUsers, total, oldArc > 0 and ("  |cffff5533" .. L("Old: %d", oldArc) .. "|r") or ""))
-
-    -- Longer translations and multi-line setup failures need real space, not
-    -- a fixed banner that can hide the last line behind the summary/header.
-    local bannerHeight = math.max(48, math.min(120, f.raidBanner.label:GetStringHeight() + 8))
-    local summaryHeight = math.max(14, math.min(64, f.summary:GetStringHeight()))
-    f.raidBanner:SetHeight(bannerHeight)
-    f.summary:ClearAllPoints()
-    f.summary:SetPoint("TOPLEFT", 12, -(52 + bannerHeight + 10))
-    f.summary:SetPoint("TOPRIGHT", -12, -(52 + bannerHeight + 10))
-    local headerY = 52 + bannerHeight + 10 + summaryHeight + 8
-    f.header:ClearAllPoints()
-    f.header:SetPoint("TOPLEFT", 8, -headerY)
-    local topOffset = headerY + HEADER_HEIGHT + 4
-    f.rosterScroll:ClearAllPoints()
-    f.rosterScroll:SetPoint("TOPLEFT", 8, -topOffset)
-    f.rosterScroll:SetPoint("BOTTOMRIGHT", -28, FOOTER_HEIGHT)
-    local totalRows = math.max(#order, 1)
-    local scale = (ARC_DB and ARC_DB.scale) or 1
-    local screenHeight = GetScreenHeight and GetScreenHeight() or 768
-    local maxVisibleRows = math.floor(((screenHeight / scale) - topOffset - FOOTER_HEIGHT - 40) / ROW_HEIGHT)
-    maxVisibleRows = math.max(6, math.min(25, maxVisibleRows))
-    local visibleRows = math.min(totalRows, maxVisibleRows)
-    local newHeight = topOffset + FOOTER_HEIGHT + visibleRows * ROW_HEIGHT
-    f:SetHeight(newHeight)
-    f.rowsContainer:SetHeight(totalRows * ROW_HEIGHT)
-    local waiting = math.max(0, total - inspected - inspectUnavailable - unverifiedGear)
-    local suffix = (waiting > 0 and L(" (waiting %d)", waiting) or "") ..
-        (inspectUnavailable > 0 and L(" (unavailable %d)", inspectUnavailable) or "") ..
-        (unverifiedGear > 0 and L(" (unverified %d)", unverifiedGear) or "")
-    f.hint:SetText(self.demoRoster and L("Demo roster - no inspect requests") or
-        L("Inspect: %d/%d%s  |  /arc help", inspected, total, suffix))
-    if self.demoRoster then f.hint:SetTextColor(0.3, 0.8, 1)
-    elseif waiting > 0 then f.hint:SetTextColor(1, 0.78, 0.2)
-    elseif inspectUnavailable > 0 then f.hint:SetTextColor(0.65, 0.65, 0.65)
-    else f.hint:SetTextColor(0.3, 1, 0.5) end
+    local waiting = math.max(0,total-inspected-unavailable-incomplete)
+    local suffix = (waiting>0 and L(" (waiting %d)",waiting) or "") ..
+        (unavailable>0 and L(" (unavailable %d)",unavailable) or "") ..
+        (incomplete>0 and L(" (unverified %d)",incomplete) or "")
+    f.hint:SetText(self.demoRoster and L("Demo roster - no inspect requests") or L("Inspect: %d/%d%s",inspected,total,suffix))
+    f.hint:SetTextColor(0.75,0.83,0.87)
+    Show(f.progress,not self.demoRoster)
+    Show(f.fill,not self.demoRoster and inspected>0)
+    if inspected>0 then f.fill:SetWidth(74*inspected/total) end
+    f.clients:SetText("ARC  "..arcUsers.."/"..total..(oldArc>0 and ("  |cffffc36e"..L("Old: %d",oldArc).."|r") or ""))
 end
 
 --=============================================================================

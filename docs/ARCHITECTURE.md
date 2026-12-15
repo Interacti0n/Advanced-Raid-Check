@@ -14,7 +14,7 @@ other library.
 | `Locales/ARC_Locales_CZ.lua` | Czech translations |
 | `Core/ARC_Gear.lua` | Upgrade-aware item level, item parsing and configurable gear rules |
 | `Core/ARC_Inspect.lua` | Inspect queue, specialization and remote equipment fallback |
-| `UI/ARC_UI.lua` | Main roster, tooltips, verdict banner and announcements |
+| `UI/ARC_UI.lua` | Raid overview, Before pull, player details, verdict, tooltips and announcements |
 | `UI/ARC_PlayerCheck.lua` | Standalone report plus inspect/context-menu integration |
 | `Core/ARC_Session.lua` | Automatic session lifecycle, attendance, encounters, deaths and activity tables |
 | `Core/ARC_Report.lua` | Selected statistics, compact chat encoding, validation and local links |
@@ -149,6 +149,16 @@ case-colliding entries and symlinked path components are rejected. Unlisted Lua
 files and obsolete copies at the root are never included.
 
 See [Release checklist](RELEASE_CHECKLIST.md) for packaging and publishing.
+
+## Main roster
+
+`ARC_CharDB.rosterView` stores `overview` (default) or `pull`. Each render
+reuses the same row widgets and a single set of player checks for the verdict,
+issue counts, concise reasons and selected player's details. The selection
+uses the full roster key. Removing the player or closing the window clears it.
+Switching views redraws cached roster data without queuing an inspect,
+broadcasting or replying to a ready check. The compact buff counters exclude
+offline players and missing aura data. They do not change the pull verdict.
 
 ## Session performance and preview isolation
 

@@ -374,6 +374,7 @@ SlashCmdList["ARC"] = function(rawMsg)
             "  /arc check [self] - target player overview, or your own local PvE check",
             "  /arc session [start|end] - raid attendance, pulls, deaths and estimated trash inactivity",
             "  Session Report > Chat - choose columns and a recipient, preview and send.",
+            "  Raid overview / Before pull - switch views at the top. Click a player for details.",
             "  Right-click a player portrait or ARC row for ARC Check.",
             "  /arc raid - expected raid mode/size and loot method; also click the setup banner.",
             "  Talents = empty available talents; Self = missing class buffs. ? means unverified.",

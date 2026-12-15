@@ -25,6 +25,14 @@ replace a live 5.4.8 client, a private server's APIs or visual inspection.
    hidden but continue tracking. Restore with `/arc manual off`.
 7. Right-click a player and test Whisper, Inspect, ARC Check and Remind.
 8. Test **Announce Missing** only in the intended test group/channel.
+9. With 25 players, click an issue twice, select a row and switch between
+   **Raid overview** and **Before pull**. Verify that names, scroll position,
+   selected details and the ready check stay in sync. Check that the selected
+   view survives a reload on that character.
+10. Compare actual WoW role, spec and buff textures with and without ElvUI.
+    Check coverage with one player outside aura range. Verify the player
+    appears as unverified. Test per-player issues, the progress bar, the ARC
+    connection tooltip and both view buttons in English, Slovak and Czech.
 
 ## Standalone player check
 

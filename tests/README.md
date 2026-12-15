@@ -36,6 +36,8 @@ mocked WoW APIs, verifies the player-check entry and checks version agreement.
 It checks:
 
 - consistent Advanced Raid Check branding, unchanged settings/slash/prefix and countdown;
+- per-character roster views, native and ElvUI controls, real WoW texture
+  references, 25-player issue navigation, selection, progress and buff coverage,
 - English fallback, Slovak/Czech switching, format-argument parity, live UI
   refresh and per-character language storage;
 - legacy, corrupt and newer saved-variable schemas without setting/history loss;

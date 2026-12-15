@@ -50,6 +50,7 @@ function methods:SetValue(value) self.value = value end
 function methods:GetFontString() self.fontString = self.fontString or object("FontString"); return self.fontString end
 function methods:NumLines() return 0 end
 function methods:SetVerticalScroll(value) self.scrollOffset = value end
+function methods:GetVerticalScroll() return self.scrollOffset or 0 end
 function methods:SetScrollChild(child) self.scrollChild = child end
 for _, name in ipairs({ "SetPoint", "ClearAllPoints", "SetFrameStrata", "SetFrameLevel", "SetClampedToScreen", "SetMovable", "EnableMouse", "RegisterForDrag", "RegisterForClicks", "StartMoving", "StopMovingOrSizing", "SetBackdrop", "SetBackdropColor", "SetBackdropBorderColor", "SetJustifyH", "SetTextColor", "SetVertexColor", "SetAlpha", "SetTexCoord", "SetDesaturated", "SetOwner", "ClearLines", "SetInventoryItem", "SetAllPoints", "SetHighlightTexture", "RegisterEvent", "SetMinMaxValues", "SetValueStep", "SetScale", "AddLine", "SetUnitBuff" }) do
     methods[name] = function() end
@@ -549,6 +550,27 @@ test("new inspect window replaces snapshot with the explicitly chosen player", f
     step(); ARC.OnInspectReady("A"); assert(f.busy)
     ARC.OnInspectReady("B"); assert(not f.busy and f.entry.gear.scanned)
 end)
+test("the native roster switches views without ElvUI or a saved preference",function()
+    ARC:Show()
+    local f=ARC.frame
+    assert(not f.elvuiSkinned and not ARC_CharDB.rosterView and f.view=="overview")
+    assert(f.views.overview.selected:IsShown() and not f.views.pull.selected:IsShown())
+    f.views.pull.scripts.OnClick()
+    assert(f.rows[1].reason:IsShown() and f.rows[1].result:IsShown() and not f.rows[1].flask:IsShown())
+    assert(ARC:GetRosterView()=="pull" and ARC_CharDB.rosterView=="pull")
+    ARC:Hide(); ARC:Show()
+    assert(f.view=="pull" and not ARC:SetRosterView("unknown") and f.view=="pull")
+    local original=ARC_CharDB
+    ARC_CharDB={language="skSK",rosterView="bad-data"}
+    ARC:Render()
+    assert(f.view=="overview" and f.rows[1].flask:IsShown() and not f.rows[1].result:IsShown())
+    ARC_CharDB=original
+    ARC:Render()
+    assert(f.view=="pull")
+    f.views.overview.scripts.OnClick()
+    ARC:Hide()
+end)
+
 test("standalone and ElvUI widget branches both load", function()
     local f = start(); assert(not f.arcSkinned); f:Hide()
     methods.SetTemplate = function(self, template) self.appliedTemplate = template end
@@ -571,6 +593,7 @@ test("standalone and ElvUI widget branches both load", function()
     ARC:Show()
     assert(ARC.frame.elvuiSkinned and ARC.frame.rows[1].elvuiSkinned)
     assert(ARC.frame.readyYes.skinned and ARC.frame.readyNo.skinned)
+    assert(ARC.frame.views.overview.skinned and ARC.frame.views.pull.skinned)
     assert(ARC.frame.sessionButton.skinned)
     assert(ARCMainRosterScrollFrameScrollBar.skinned)
     assert(ARCOptionsLanguage.skinned and ARCOptionsMinIlvlApply.skinned and ARCOptionsDemoRoster.skinned)
@@ -598,9 +621,17 @@ test("random demo roster is isolated from live data and cleared by a real ready 
     assert(ARC.roster == liveRoster)
     for key in pairs(ARC.roster) do assert(not key:find("Demo", 1, true)) end
     assert(ARC.frame.title:GetText():find("DEMO", 1, true) and ARC.frame.announce.disabled)
+    ARC.frame.views.pull.scripts.OnClick()
+    local first=ARC.frame.rows[1]
+    first.scripts.OnMouseUp(first,"LeftButton")
+    assert(ARC.frame.selectedName==ARC.demoOrder[1] and first.reason:IsShown())
+    assert(ARC.frame.announce.disabled and ARC.frame.readyYes.disabled and not ARC.frame.fill:IsShown())
+    ARC.frame.views.overview.scripts.OnClick()
+    assert(first.spec.texture[1]==ARC.demoRoster[first.fullName].specIcon and first.spec:IsShown())
     assert(ARCOptionsDemoRoster:GetText() == "Exit Demo Roster")
     ARCEventFrame.scripts.OnEvent(ARCEventFrame, "READY_CHECK", "SomeoneElse", 30)
     assert(not ARC.demoRoster and not ARC.demoOrder)
+    assert(not ARC.frame.selectedName)
     assert(ARCOptionsDemoRoster:GetText() == "Load Random 10-player Demo")
 end)
 local function readyEvent(event, ...)
@@ -1168,7 +1199,7 @@ test("empty talents are errors in the report and raid columns, not glyphs", func
     ARC:Show()
     local row = ARC.frame.rows[1]
     assert(row.tal:GetText() == "!2" and row.tal.textColor[2] == 0.25)
-    assert(ARC.frame.summary:GetText():find("Talents: 1", 1, true))
+    assert(ARC.frame.signals.tal:IsShown() and ARC.frame.signals.tal.label:GetText()=="Talents: 1")
     ARC:Hide()
 end)
 
@@ -1515,11 +1546,11 @@ test("raid setup banner is red on mismatch, updates on events and opens options"
         GetLootMethod = function() return loot end }, function()
         ARC:Render()
         local banner = ARC.frame.raidBanner
-        assert(banner.bg.vertexColor[1] == 0.8 and banner.label:GetText():find("MISMATCH", 1, true))
-        assert(banner.points[1][3] == -52 and banner.height == 48 and ARC.frame.width == 872)
+        assert(banner.bg.vertexColor[1] == 0.8 and banner.setup:GetText():find("MISMATCH", 1, true))
+        assert(banner.points[1][3] == -44 and banner.height >= 42 and ARC.frame.width == 872)
         loot = "master"
         ARCEventFrame.scripts.OnEvent(ARCEventFrame, "PARTY_LOOT_METHOD_CHANGED")
-        assert(banner.label:GetText():find("Raid setup OK", 1, true), "Setup status remains visible below readiness")
+        assert(banner.setup:GetText():find("Raid setup OK", 1, true), "Setup stays visible next to readiness")
         local opened = false
         withGlobals({ InterfaceOptionsFrame_OpenToCategory = function(panel) opened = panel == ARC.raidOptionsPanel end }, function()
             banner.scripts.OnClick(banner)
@@ -1538,7 +1569,7 @@ test("self-buff findings render directly in the standalone report and raid summa
     units.player.class = "PRIEST"
     ARC:Show()
     assert(ARC.frame.rows[1].selfBuff:GetText() == "!1")
-    assert(ARC.frame.summary:GetText():find("Self: 1", 1, true))
+    assert(ARC.frame.signals.selfBuff:IsShown() and ARC.frame.signals.selfBuff.label:GetText()=="Self: 1")
     units.player.class, alice.class = nil, nil
     ARC:Hide()
 end)
@@ -1839,7 +1870,7 @@ test("Healthstone stays in the raid column but not standalone gear check", funct
         entry.preparation = { pet="0", healthstone="0", checkedAt=now }
         entry.lastComm = now
         ARC:Render()
-        assert(ARC.frame.summary:GetText():find("HS: 2", 1, true))
+        assert(ARC.frame.signals.hs:IsShown() and ARC.frame.signals.hs.label:GetText()=="HS: 2")
         local row
         for _, candidate in ipairs(ARC.frame.rows) do if candidate.fullName == "Alice-Realm" then row = candidate end end
         assert(row.hs:GetText() == "!0" and row.hs.textColor[2] == 0.25)
@@ -1988,7 +2019,7 @@ test("Talents label and row tooltip omit the old glyph parenthesis", function()
     row.scripts.OnEnter(row)
     local text = table.concat(GameTooltip.tooltipLines, "\n")
     assert(text:find("Talents:", 1, true) and not text:find("available tiers only", 1, true) and not text:find("no glyph check", 1, true))
-    assert(ARC.frame.summary:GetText():find("Talents:", 1, true))
+    assert(not ARC.frame.signals.tal:IsShown(), "A zero count should not appear as a problem")
     assert(row.tal.width == 60 and row.selfBuff.points[1][2] == 686)
     local foundHeader = false
     for _, label in ipairs(ARC.frame.header.labels) do
@@ -2010,10 +2041,10 @@ test("raid branding preserves slash commands, minimap actions, settings and coun
     assert(GameTooltip.tooltipLines[1] == "ARC - Advanced Raid Check")
     ARC.readyCheckActive, ARC.readyCheckExpiresAt, readyTimeLeft = true, now + 13, 13
     ARC:Render()
-    assert(ARC.frame.title:GetText() == "ARC - Advanced Raid Check (13 seconds remaining)")
+    assert(ARC.frame.title:GetText() == "ARC - Advanced Raid Check" and ARC.frame.response:GetText():find("13s",1,true))
     ARC.readyCheckActive, ARC.readyCheckFinished = false, true
     ARC:Render()
-    assert(ARC.frame.title:GetText() == "ARC - Advanced Raid Check (Finished)")
+    assert(ARC.frame.response:GetText():find("(Finished)",1,true))
     ARC.readyCheckFinished, readyTimeLeft = false, 30
     ARC:Hide(); GameTooltip:Hide()
 end)
@@ -2167,7 +2198,7 @@ test("expiring consumables are yellow, counted and included in confirmed reminde
     ARC:Render()
     local row = ARC.frame.rows[1]
     assert(row.flask.vertexColor[1] == 1 and row.flask.vertexColor[2] == 0.72)
-    assert(ARC.frame.summary:GetText():find("Soon: 1", 1, true))
+    assert(ARC.frame.signals.soon:IsShown() and ARC.frame.signals.soon.label:GetText()=="Soon: 1")
     local whisper
     withGlobals({ SendChatMessage = function(message, channel, _, target)
         whisper = { message, channel, target }
@@ -2187,7 +2218,7 @@ test("ARC versions compare numerically and outdated peers are visible", function
     entry.arcVersion = "1.5.0"
     ARC:Render()
     assert(ARC.frame.rows[1].arc:GetText() == "Old")
-    assert(ARC.frame.summary:GetText():find("Old: 1", 1, true))
+    assert(ARC.frame.clients:GetText():find("Old: 1", 1, true))
     ARC:Hide()
 end)
 
@@ -3180,16 +3211,18 @@ test("multiline banner and summary reserve space above roster columns", function
     local verdict,setup=ARC.GetRaidReadinessVerdict,ARC.GetRaidSetupStatus
     ARC.GetRaidReadinessVerdict=function() return "READY\nSECOND\nTHIRD\nFOURTH", "good" end
     ARC.GetRaidSetupStatus=function() return "OK\nLINE", "good" end
-    local summaryHeight=ARC.frame.summary.GetStringHeight
-    ARC.frame.summary.GetStringHeight=function() return 39 end
-    ARC:Render()
     local f=ARC.frame
-    local bannerHeight=f.raidBanner.height
-    assert(bannerHeight > 48)
+    local entry=ARC:GetDisplayEntry(f.rows[1].fullName)
+    entry.auraDataAvailable=true; entry.food,entry.flask=false,false
+    f.signals.food.label.GetStringWidth=function() return 500 end
+    f.signals.flask.label.GetStringWidth=function() return 500 end
+    ARC:Render()
+    assert(f.raidBanner.height>48 and f.summary.height>=48)
     local headerY=-f.header.points[1][3]
-    assert(headerY > 52+bannerHeight+39)
+    assert(headerY>44+f.raidBanner.height+f.summary.height)
     ARC.GetRaidReadinessVerdict,ARC.GetRaidSetupStatus=verdict,setup
-    f.summary.GetStringHeight=summaryHeight
+    f.signals.food.label.GetStringWidth=nil
+    f.signals.flask.label.GetStringWidth=nil
     ARC:Render(); ARC:Hide()
 end)
 
@@ -3745,7 +3778,7 @@ test("setup mismatch overrides a clean raid and nil connection matches offline",
             e.talents=ARC:DecodeTalents("111111","MAGE",90,"comm")
             e.food,e.flask,e.auraDataAvailable,e.ready=true,true,true,"ready"
         end
-        ARC:Render(); local banner=ARC.frame.raidBanner.label:GetText()
+        ARC:Render(); local banner=ARC.frame.raidBanner.setup:GetText()..ARC.frame.raidBanner.label:GetText()
         assert(banner:find("MISMATCH",1,true) and not banner:find("READY TO PULL",1,true))
         assert(select(2,ARC:GetRaidReadinessVerdict())=="bad")
         ARC_DB.raidSetup.difficulty=3; assert(select(2,ARC:GetRaidReadinessVerdict())=="good")
@@ -3763,7 +3796,7 @@ test("SK and CZ render full diagnostics, summary, progress and current aura info
         alice.visible=false; ARC:RefreshRosterStatus()
         for _,lang in ipairs({"skSK","csCZ"}) do
             ARC:SetLanguage(lang)
-            assert(ARC.frame.summary:GetText():find(lang=="skSK" and "Pripravení" or "Připraveni",1,true))
+            assert(ARC.frame.views.overview:GetText():find(lang=="skSK" and "Prehľad raidu" or "Přehled raidu",1,true))
             assert(ARC.frame.hint:GetText():find("nedostupné",1,true))
             local hs=ARC:LocalizeDiagnostic("Healthstone: 3 remaining use(s), reported by ARC; cooldown not checked")
             assert(hs:find("3",1,true) and not hs:find("remaining",1,true))
@@ -4527,6 +4560,174 @@ test("unknown and malformed chat stays readable and stale links never open a dif
         ItemRefTooltip:SetHyperlink(reportLink(text))
         assert(ARC.sharedReportFrame.report.received==1)
         now=prev
+    end)
+end)
+end
+
+do
+local function rosterPreview(n,run)
+    menuStart()
+    ARC:Hide()
+    local saved={}
+    for i=1,n do
+        local unit="raid"..i
+        saved[unit]=units[unit]
+        units[unit]={name=string.format("Preview%02d",i),guid="VIEW"..i,online=true,visible=true}
+    end
+    local oldActive,oldFinished=ARC.readyCheckActive,ARC.readyCheckFinished
+    ARC.readyCheckActive,ARC.readyCheckFinished=false,false
+    withGlobals({
+        IsInRaid=function()return true end,IsInGroup=function()return true end,
+        GetNumGroupMembers=function()return n end,GetScreenHeight=function()return 768 end,
+        GetInstanceInfo=function()return "Siege of Orgrimmar","raid",5 end,
+    },function()
+        ARC:SetRosterView("overview")
+        ARC:Show()
+        local members={}
+        for i,name in ipairs(ARC.order) do
+            local e=ARC.roster[name]
+            e.gear={scanned=true,issueCount=0,auditComplete=true}
+            e.talents=ARC:DecodeTalents("111111","MAGE",90,"comm")
+            e.selfBuffs={checked=1,missing={},unknown={}}
+            e.online,e.auraDataAvailable,e.inspectable,e.ready=true,true,true,"ready"
+            e.flask,e.food,e.flaskExpiresAt,e.foodExpiresAt=true,true,now+600,now+600
+            e.specIcon="Interface\\Icons\\Spell_Fire_FireBolt02"
+            e.crit,e.critName,e.critIcon=true,"Arcane Brilliance","Interface\\Icons\\Spell_Holy_MagicalSentry"
+            e.critSource=ARC.order[1]
+            members[i]=e
+        end
+        ARC:Render()
+        run(ARC.frame,members)
+        ARC:SetRosterView("overview")
+        ARC:Hide()
+        assert(not ARC.frame.selectedName and not ARC.frame.checks and ARC.frame.rosterScroll:GetVerticalScroll()==0)
+    end)
+    for i=1,n do units["raid"..i]=saved["raid"..i] end
+    ARC.readyCheckActive,ARC.readyCheckFinished=oldActive,oldFinished
+    wipe(ARC.roster)
+end
+
+test("view switch keeps the same WoW artwork, player selection, scroll and ready-check state without network work",function()
+    rosterPreview(25,function(f,m)
+        local entry=m[12]
+        entry.flask=false
+        entry.foodExpiresAt=now+134
+        entry.foodIcon="Interface\\Icons\\INV_Misc_Food_100_HardCheese"
+        ARC.readyCheckActive=true
+        m[3].ready="waiting"
+        m[7].ready="notready"
+        ARC:Render()
+        assert(f.title:GetText():find("Siege of Orgrimmar",1,true))
+        assert(f.response:GetText():find("23/25") and f.answers:GetText():find("Waiting: 1",1,true))
+        assert(f.checks[entry.fullName].state=="bad" and entry.ready=="ready")
+        local row=f.rows[12]
+        assert(row.passes.gear:IsShown() and not row.gear:IsShown())
+        assert(row.passes.tal:IsShown() and row.stripe:IsShown())
+        assert(row.flask.texture[1]=="Interface\\RaidFrame\\ReadyCheck-NotReady" and row.food.texture[1]==entry.foodIcon)
+        row.scripts.OnMouseUp(row,"LeftButton")
+        assert(f.selectedName==entry.fullName and row.selection:IsShown())
+        assert(f.detail.text:GetText():find("Missing flask",1,true) and f.detail.text:GetText():find("2:14",1,true))
+        f.rosterScroll:SetVerticalScroll(52)
+        local calls,original,oldQueue=0,responseCount,#ARC.inspectQueue
+        local function unexpected() calls=calls+1 end
+        withGlobals({NotifyInspect=unexpected,SendChatMessage=unexpected,SendAddonMessage=unexpected,
+            ConfirmReadyCheck=unexpected,UnitBuff=unexpected,GetInventoryItemLink=unexpected},function()
+            for i=1,4 do
+                f.views.pull.scripts.OnClick()
+                assert(f.rows[12]==row and row.reason:IsShown() and not row.food:IsShown() and not row.passes.gear:IsShown())
+                assert(row.reason:GetText():find("Missing flask") and row.reason:GetText():find("Food 2:14",1,true))
+                assert(row.ready.texture[1]=="Interface\\RaidFrame\\ReadyCheck-Ready")
+                assert(row.result.texture[1]=="Interface\\RaidFrame\\ReadyCheck-NotReady")
+                assert(row.role:IsShown() and row.spec.texture[1]==entry.specIcon and row.spec:IsShown())
+                assert(row.ilvl.points[1][2]==620 and not f.header.hits.crit:IsShown())
+                assert(not f.signals.flask:IsShown() and f.buffCoverage.crit:IsShown())
+                assert(f.rows[3].reason:GetText():find("Waiting for ready check",1,true))
+                assert(f.rows[7].reason:GetText():find("Not Ready",1,true))
+                f.views.overview.scripts.OnClick()
+                assert(f.selectedName==entry.fullName and row.selection:IsShown() and f.rosterScroll:GetVerticalScroll()==52)
+                assert(row.food:IsShown() and not row.reason:IsShown() and not row.result:IsShown())
+                assert(row.ilvl.points[1][2]==462 and row.crit.texture[1]==entry.critIcon and f.header.hits.crit:IsShown())
+                assert(row.crit.drawLayer=="OVERLAY" and not row.crit.backdrop and row.passes.gear:IsShown())
+            end
+        end)
+        assert(calls==0 and responseCount==original and #ARC.inspectQueue==oldQueue)
+        assert(f.fill:IsShown() and f.fill.width==74)
+    end)
+end)
+
+test("issue shortcuts count people, cycle, scroll and follow identity rather than a recycled row",function()
+    rosterPreview(25,function(f,m)
+        assert(f.noIssues:IsShown() and not f.signals.flask:IsShown())
+        m[2].flask,m[24].flask=false,false
+        m[3].foodExpiresAt,m[3].flaskExpiresAt=now+22,now+84
+        ARC:Render()
+        local item=f.signals.flask
+        assert(item.label:GetText()=="Flask: 2" and #f.signals.soon.names==1)
+        item.scripts.OnClick(item)
+        assert(f.rows[2].selection:IsShown() and f.selectedName==m[2].fullName)
+        item.scripts.OnClick(item)
+        assert(f.selectedName==m[24].fullName and not f.rows[2].selection:IsShown())
+        assert(f.rosterScroll:GetVerticalScroll()==(25-f.visibleRows)*26)
+        ARC.order[1],ARC.order[24]=ARC.order[24],ARC.order[1]
+        ARC:Render({raid1=true})
+        assert(f.rows[1].selection:IsShown() and f.detail.name==m[24].name and not f.rows[24].selection:IsShown())
+        m[2].flask,m[24].flask=true,true
+        ARC:Render({raid2=true,raid24=true})
+        assert(not item:IsShown() and f.detail.text:GetText():find("Checks passed"))
+        ARC.roster[table.remove(ARC.order,1)]=nil
+        ARC:Render()
+        assert(not f.selectedName and not f.detail.lines and not f.rows[1].selection:IsShown())
+        assert(not f.rows[25]:IsShown() and not f.rows[25].fullName)
+    end)
+end)
+
+test("compact buff coverage uses verified auras and native textures, unknown players never appear as missing",function()
+    rosterPreview(4,function(f,m)
+        m[2].crit,m[2].critName,m[2].critSource=false,nil,nil
+        m[3].auraDataAvailable,m[3].inspectable,m[3].gear=false,false,nil
+        m[4].online=false
+        ARC:SetRosterView("pull")
+        local crit=f.buffCoverage.crit
+        assert(crit.label:GetText()=="Crit  1/2" and crit.icon.texture[1]==m[1].critIcon)
+        crit.scripts.OnEnter(crit)
+        local text=table.concat(GameTooltip.tooltipLines," ")
+        assert(text:find("Preview01 - Arcane Brilliance",1,true) and text:find("Missing buff: Preview02",1,true))
+        assert(text:find("Unverified players: 2",1,true))
+        crit.scripts.OnLeave(crit)
+        crit.scripts.OnClick(crit)
+        assert(f.selectedName==m[2].fullName)
+        assert(f.rows[3].reason:GetText()=="Out of range" and f.checks[m[3].fullName].state=="warn")
+        assert(f.rows[4].reason:GetText()=="Offline" and f.checks[m[4].fullName].state=="bad")
+        assert(f.fill.width==74*3/4)
+        m[1].auraDataAvailable,m[2].auraDataAvailable=false,false
+        ARC:Render()
+        assert(crit.label:GetText()=="Crit  ?" and crit.icon.texture[1]=="Interface\\RaidFrame\\ReadyCheck-Waiting")
+        ARC:SetRosterView("overview")
+        assert(not f.signals.food:IsShown() and not f.signals.flask:IsShown())
+        assert(f.signals.offline:IsShown() and f.signals.range:IsShown())
+    end)
+end)
+
+test("selected equipment details stay current, translated and readable in either mode",function()
+    rosterPreview(2,function(f,m)
+        local row=f.rows[2]
+        m[2].gear={scanned=true,auditComplete=true,issueCount=2,missingGems=1,missingGemSlots={"Belt"},missingEnchants={"Back"}}
+        ARC:Render()
+        assert(row.gear:IsShown() and row.gear:GetText()=="!2" and not row.passes.gear:IsShown())
+        row.healthHover.scripts.OnMouseUp(row.healthHover,"LeftButton")
+        assert(f.detail.text:GetText():find("Missing gems",1,true) and f.detail.text:GetText():find("Missing enchants",1,true))
+        f.detail.scripts.OnEnter(f.detail)
+        assert(GameTooltip:IsShown() and #GameTooltip.tooltipLines==3)
+        f.detail.scripts.OnLeave(f.detail)
+        ARC:SetRosterView("pull")
+        for _,language in ipairs({"skSK","csCZ","enGB"}) do
+            ARC:SetLanguage(language)
+            assert(f.views.pull:GetText():find(ARC:Text("Before pull"),1,true))
+            assert(row.reason:GetText()==ARC:Text("Gear issues: %d",2))
+            assert(f.detail.text:GetText():find(ARC:Text("Missing enchants: %s",ARC:Text("Back")),1,true))
+        end
+        row.scripts.OnMouseUp(row,"LeftButton")
+        assert(not f.selectedName and not f.detail.icon:IsShown())
     end)
 end)
 end

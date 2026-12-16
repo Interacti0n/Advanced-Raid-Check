@@ -494,8 +494,15 @@ function ARC:InitSessionTracker()
             session.instanceID = session.instanceID or instanceID
         end
         self.sessionActivity, self.sessionMemberState, self.sessionRevivedAt = {}, {}, {}
-        -- Do not add an unobserved logout interval to player attendance.
-        for _, member in pairs(self.activeSession.members or {}) do
+        -- Rebuild revival timers on this client's clock. Time spent loading
+        -- consumes grace, but never counts towards attendance or trash idle.
+        local grace, uptime = session.trashSettings.reviveGrace, GetTime()
+        for key, member in pairs(session.members) do
+            local remaining = (Nonnegative(member.recoveryUntil) or 0) - resumedAt
+            member.recoveryUntil = nil
+            if not stale and member.presentSince and remaining > 0 and remaining <= grace then
+                self.sessionRevivedAt[key] = uptime - (grace - remaining)
+            end
             local lastSeen = math.min(member.lastSeen or last, last)
             local kind = member.deadSince and member.deadKind
             CloseDeadTime(member, lastSeen)
@@ -2632,11 +2639,23 @@ tracker:SetScript("OnEvent", function(_, event, ...)
         -- Mark the final observed second before /reload or logout. Do not
         -- extend attendance beyond an already observed instance departure.
         local session = ARC.activeSession
-        if not session or (session.automatic and ARC.autoOutsideSince) then return end
-        local now = WallTime()
-        session.lastUpdatedAt = now
-        for _, member in pairs(session.members) do
-            if member.presentSince then member.lastSeen = now end
+        if not session then return end
+        local observing = not (session.automatic and ARC.autoOutsideSince)
+        -- Pack state lives only in memory. Flush the last confirmed hit with
+        -- the same interruption rules as a manual stop, leaving bosses open.
+        if ARC.trashCombatStartedAt then ARC:EndTrashCombat(nil, true) end
+        local now, uptime, grace = WallTime(), GetTime(), ARC:GetTrashSettings().reviveGrace
+        if observing then session.lastUpdatedAt = now end
+        for key, member in pairs(session.members) do
+            if member.presentSince then
+                if observing then member.lastSeen = now end
+                -- A player can revive outside during a runback. Save only
+                -- the outstanding deadline, independently of attendance.
+                local revived = ARC.sessionRevivedAt[key]
+                if revived and not member.deadSince and uptime - revived < grace then
+                    member.recoveryUntil = now + (grace - (uptime - revived))
+                end
+            end
         end
     elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
         ARC:UpdateAutoSession()

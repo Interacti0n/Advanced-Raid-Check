@@ -75,6 +75,9 @@ and specifically confirm a new session's five-second join/seven-second activity
 thresholds, exclusion of shorter packs, retroactive credit, 30-second revival grace,
 dead/offline exclusions, ghost runback continuity and reload during a boss.
 Old saved sessions keep their original limits. Settings affect only new sessions.
+In a test group, reload shortly after a revival. Confirm that only the rest
+of the recovery window is protected. A reload during a trash fight must retain
+confirmed time without charging an interrupted pack as **Missed**.
 Verify shared reports with and without ARC, including an interrupted transfer,
 localized column labels, chat filters, whisper recipients and ordinary item links.
 

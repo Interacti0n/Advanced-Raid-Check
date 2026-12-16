@@ -197,7 +197,16 @@ hits closes the player's gap immediately. Any part beyond the latest confirmed
 hit counts only if another exchange or tracked enemy death confirms the fight
 continued. The six-second timeout never adds time by itself. Repeated
 updates add only the difference, never the same seconds twice. Shorter intervals
-are ignored. Existing saved totals are not recalculated by this update.
+are ignored.
+
+On `/reload` or normal logout, ARC saves the observed fight through the last
+confirmed event. An interrupted pack cannot count as **Missed**. If the last
+tracked enemy already died, the completed pack counts once. Time spent loading
+consumes any remaining revival grace, including on a runback. For example,
+reloading three seconds after revival and taking four seconds to load leaves
+23 seconds of the default 30. Loading time adds no trash inactivity.
+
+Existing saved totals are not recalculated by this update.
 Options allows join/active limits of 1–60 seconds and revival grace of 0–120
 seconds. New sessions capture the current settings. The one-time upgrade
 changes a saved join grace of 15 to 5, including a manually chosen 15.

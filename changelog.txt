@@ -13,8 +13,9 @@ v1.11.0 CHANGES
     eligible time and longest idle gap to session reports.
   - Share observations of the same pack between ARC clients to fill combat
     log gaps, including actions by players without ARC.
-  - Exclude recovery time, gaps between packs and time outside the instance.
-    Ignore evades, unrelated self-casts and passive shield procs as actions.
+  - Keep confirmed trash time and remaining revival grace through a reload.
+    Exclude gaps between packs, recovery and time outside the raid. Ignore
+    evades, unrelated self-casts and passive shield procs as actions.
   - Recognize Warlock Dark Intent for Stamina and hide outdated buff details.
     A confirmed raid setup mismatch now blocks READY TO PULL.
   - Recheck gear after item level, spec or profession changes. Use spec role

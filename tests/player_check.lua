@@ -4079,6 +4079,90 @@ test("dead time excludes logout gaps and absence, never guesses a death on joini
     alice.dead=false; units.party1=nil; ARC_DB.sessions={}
 end)
 
+test("logout settles only confirmed trash time and never marks an interrupted pack as missed",function()
+    menuStart(); units.party1=alice
+    withGlobals({IsInGroup=function() return true end, GetNumGroupMembers=function() return 2 end},function()
+        local function hit() ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"SELF","Me",0,0,"NPC","Trash") end
+        local function logout() ARCSessionEventFrame.scripts.OnEvent(ARCSessionEventFrame,"PLAYER_LOGOUT") end
+        assert(ARC:StartRaidSession())
+        local s=ARC.activeSession
+        local m=s.members["Alice-Realm"]
+        hit(); now=now+3; hit(); now=now+3; hit(); ARC:TickTrashInactivity()
+        now=now+2; hit(); now=now+1; logout(); logout()
+        assert(not ARC.trashCombatStartedAt and s.trashCombats==1 and s.trashCombatSeconds==8)
+        assert(m.trashEligibleSeconds==8 and m.trashInactiveSeconds==8 and not m.trashPacks)
+        now=now+4; ARC:InitSessionTracker()
+        hit(); now=now+4; hit(); logout()
+        assert(s.trashCombatSeconds==12 and m.trashEligibleSeconds==8 and not m.trashPacks)
+        now=now+3; ARC:InitSessionTracker()
+        hit(); now=now+5; ARC:SessionCombatLog(now,"UNIT_DIED",false,nil,nil,0,0,"NPC","Trash")
+        logout() -- enemy died, but the normal end-of-pack tick has not run yet
+        assert(s.trashCombats==3 and s.trashCombatSeconds==17)
+        assert(m.trashEligibleSeconds==13 and m.trashInactiveSeconds==13 and m.trashMissed==1 and m.trashPacks==1)
+        ARC:EndRaidSession()
+    end)
+    units.party1=nil; ARC_DB.sessions={}
+end)
+
+test("repeated reloads preserve only the unexpired part of revival grace",function()
+    menuStart(); units.party1=alice
+    withGlobals({IsInGroup=function() return true end, GetNumGroupMembers=function() return 2 end},function()
+        local function hit() ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"SELF","Me",0,0,"NPC","Trash") end
+        local function reload(delay)
+            ARCSessionEventFrame.scripts.OnEvent(ARCSessionEventFrame,"PLAYER_LOGOUT")
+            now=now+delay; ARC:InitSessionTracker()
+        end
+        local function revive()
+            alice.dead=true; ARC:UpdateSessionRoster()
+            now=now+2; alice.dead=false; ARC:UpdateSessionRoster()
+        end
+        assert(ARC:StartRaidSession())
+        local m=ARC.activeSession.members["Alice-Realm"]
+        revive(); now=now+3; reload(4)
+        hit(); now=now+4; hit(); now=now+4; hit(); ARC:EndTrashCombat()
+        assert(m.trashEligibleSeconds==0 and m.trashInactiveSeconds==0 and not m.trashPacks)
+        now=now+2; reload(3) -- 20 seconds since revival, 10 seconds remaining
+        hit(); for i=1,3 do now=now+4; hit() end
+        now=now+5; hit(); ARC:EndTrashCombat()
+        assert(m.trashEligibleSeconds==7 and m.trashInactiveSeconds==7 and not m.trashPacks)
+        revive(); now=now+1; reload(31)
+        hit(); now=now+5; hit(); ARC:EndTrashCombat()
+        assert(m.trashEligibleSeconds==12 and m.trashInactiveSeconds==12 and m.trashMissed==1)
+        ARC:EndRaidSession()
+    end)
+    units.party1=nil; ARC_DB.sessions={}
+end)
+
+test("reloading during a runback retains recovery without extending attendance outside the raid",function()
+    menuStart(); units.party1=alice
+    local inside=true
+    withGlobals({IsInGroup=function() return true end, GetNumGroupMembers=function() return 2 end,
+        IsInInstance=function() return inside,inside and "raid" or "none" end,
+        GetInstanceInfo=function() return "Raid",inside and "raid" or "none",5,nil,nil,nil,nil,123 end},function()
+        ARC_DB.autoSessions,ARC_DB.autoSessionSuppressedKey=true,nil
+        ARC:UpdateAutoSession()
+        local session=assert(ARC.activeSession)
+        local m=session.members["Me-Realm"]
+        now=now+5; units.player.dead=true; inside=false
+        ARCSessionEventFrame.scripts.OnEvent(ARCSessionEventFrame,"PLAYER_ENTERING_WORLD")
+        now=now+8; units.player.dead=false
+        ARCSessionEventFrame.scripts.OnEvent(ARCSessionEventFrame,"PLAYER_UNGHOST")
+        ARCSessionEventFrame.scripts.OnUpdate(ARCSessionEventFrame,1)
+        local observed=m.lastSeen
+        assert(ARC.autoOutsideSince and m.otherDeadSeconds==8)
+        now=now+3; ARCSessionEventFrame.scripts.OnEvent(ARCSessionEventFrame,"PLAYER_LOGOUT")
+        assert(m.lastSeen==observed)
+        now=now+6; inside=true; ARC.autoOutsideSince,ARC.autoOutsideRaid=nil,nil
+        ARC:InitSessionTracker(); ARC:UpdateAutoSession()
+        assert(ARC.activeSession==session and m.totalPresent==13)
+        local function hit() ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"A","Alice",0,0,"NPC","Trash") end
+        hit(); now=now+5; hit(); ARC:EndTrashCombat()
+        assert(m.trashEligibleSeconds==0 and not m.trashPacks)
+        ARC:EndRaidSession("automatic")
+    end)
+    units.party1=nil; ARC_DB.sessions={}
+end)
+
 test("ready results count one failure per player, handle offline, no answer, swaps and cancelled checks",function()
     menuStart(); units.party1=alice; units.party2=bob
     local manual=ARC_DB.manualMode

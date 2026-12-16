@@ -109,8 +109,12 @@ The tracker keeps a short rolling timeline per player so late observations
 can correct recent idle intervals without accumulating the same gap twice.
 At a gap ending with peer-only evidence ARC tolerates 0.50 seconds of transit
 and 0.05 seconds of age rounding. Player counters stay provisional until
-confirmed combat spans the session's join grace. Only aggregate counters
-persist. The optional counters need no history rewrite.
+confirmed combat spans the session's join grace. On `PLAYER_LOGOUT` the tracker
+settles an open pack at its last confirmed event and stores any unexpired
+revival deadline as `member.recoveryUntil` in wall-clock seconds. On resume it
+restores the remaining grace using the client's current uptime and clears the
+deadline. Neither raw events nor uptime values from the pack are restored.
+Older reports require no history rewrite.
 
 ## Shared session tables
 

@@ -89,6 +89,8 @@ It checks:
   duplicate observations, interrupted fights and 40-player message bounds;
 - ghost runback continuity, live encounter reload, stale/missed ends, mismatched
   encounter IDs, pull-cap isolation, resets/wipes/kills and copyable reports;
+- mid-pack logout, reload before the last enemy death settles, short packs
+  and remaining revival grace across repeated reloads and runbacks;
 - unknown-spec meta safety, wrong main-stat flasks, independent banner colors,
   wrapped banner spacing and data freshness hints;
 - opacity, isolated 10-player preview, paused preview inspection, grouped

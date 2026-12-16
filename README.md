@@ -1,7 +1,7 @@
 # ARC — Advanced Raid Check
 
 > **Test build 1.11.0-rc.1** is ready for raid testing. Full raid and ElvUI
-> verification is pending. The [latest stable ZIP](https://github.com/Interacti0n/ARC-Advanced-Raid-Check/releases/latest)
+> verification is pending. The [latest stable ZIP](https://github.com/Interacti0n/Advanced-Raid-Check/releases/latest)
 > remains available on GitHub.
 
 ARC is a lightweight raid-readiness addon for World of Warcraft: Mists of
@@ -23,7 +23,7 @@ answering ready checks automatically.
 
 ## Install
 
-1. Download the latest ZIP from [GitHub Releases](https://github.com/Interacti0n/ARC-Advanced-Raid-Check/releases/latest).
+1. Download the latest ZIP from [GitHub Releases](https://github.com/Interacti0n/Advanced-Raid-Check/releases/latest).
 2. Extract it into `World of Warcraft/Interface/AddOns/` so the file is at
    `Interface/AddOns/ARC/ARC.toc`.
 3. Fully exit WoW and start it again. On this MoP client, `/reload` may keep an

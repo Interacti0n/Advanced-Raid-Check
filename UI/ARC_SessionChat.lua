@@ -39,6 +39,9 @@ end
 
 local function UpdateControls(panel, message, problem)
     local busy = panel.job ~= nil
+    I.SetFrameShown(panel.track,busy)
+    I.SetFrameShown(panel.fill,busy)
+    if busy then panel.fill:SetWidth(1) end
     for key, button in pairs(panel.channels) do
         if busy or panel.channel == key then button:Disable() else button:Enable() end
         I.SetFrameShown(button.indicator, panel.channel == key)
@@ -94,6 +97,7 @@ local function SendNext(panel)
     end
     if job.sent > 0 and ARC.ShareReportPart then ARC:ShareReportPart(line, job.channel, job.recipient) end
     job.sent = job.sent + 1
+    panel.fill:SetWidth(math.max(1,math.floor(566*job.sent/#job.lines)))
     if job.sent == #job.lines then
         Stop(panel, L("Sent to %s. Messages: %d.", job.destination, job.sent))
     else
@@ -151,7 +155,7 @@ end
 function ARC:CreateSessionChat(frame)
     local panel = CreateFrame("Frame", nil, frame)
     frame.chat, panel.report = panel, frame
-    panel:SetPoint("TOPLEFT", 18, -132)
+    panel:SetPoint("TOPLEFT",18,-frame.tableTop)
     panel:SetPoint("BOTTOMRIGHT", -18, 52)
     panel.fields, panel.checks, panel.channels = {}, {}, {}
     panel.channel = "WHISPER"
@@ -165,20 +169,20 @@ function ARC:CreateSessionChat(frame)
     end
     for index, option in ipairs(CHANNELS) do
         local key = option[1]
-        panel.channels[key] = Button((index-1)*114, 0, 108, function()
+        panel.channels[key] = Button((index-1)*127, 0, 121, function()
             if panel.job then return end
             panel.channel = key
             panel.recipient:ClearFocus()
             UpdateControls(panel)
         end)
         local button = panel.channels[key]
-        local indicator = button:CreateTexture(nil, "OVERLAY")
-        indicator:SetPoint("BOTTOMLEFT", 3, 0)
-        indicator:SetPoint("BOTTOMRIGHT", -3, 0)
-        indicator:SetHeight(2)
-        indicator:SetTexture(0.2, 1, 0.7, 1)
-        button.indicator = indicator
+        button.indicator = I.UI.Indicator(button)
     end
+    panel.track,panel.fill = I.UI.Progress(panel,566)
+    panel.track:SetPoint("BOTTOMLEFT",4,1)
+    panel.track:Hide()
+    panel.fill:Hide()
+    I.UI.Strip(panel,58,80,0)
     panel.to = Label(panel, 4, 36, 90)
     local input = CreateFrame("EditBox", "ARCSessionWhisper", panel, "InputBoxTemplate")
     panel.recipient = input
@@ -206,12 +210,12 @@ function ARC:CreateSessionChat(frame)
     local saved = ARC_CharDB and ARC_CharDB.chatColumns
     for index, column in ipairs(COLUMNS) do
         local key = column[1]
-        local x, y = ((index-1)%4)*170, 58+math.floor((index-1)/4)*25
+        local x,y = 5+((index-1)%4)*188,60+math.floor((index-1)/4)*25
         local check = CreateFrame("CheckButton", "ARCSessionChatColumn" .. index, panel, "UICheckButtonTemplate")
         check:SetPoint("TOPLEFT", x, -y)
         check:SetSize(23, 23)
-        if check.SetHitRectInsets then check:SetHitRectInsets(0, -141, 0, 0) end
-        check.label = Label(panel, x+24, y+5, 144)
+        if check.SetHitRectInsets then check:SetHitRectInsets(0,-158,0,0) end
+        check.label = I.UI.Font(frame,Label(panel,x+24,y+5,161),11)
         panel.fields[key] = column[3]
         if type(saved) == "table" and type(saved[key]) == "boolean" then panel.fields[key] = saved[key] end
         check:SetChecked(panel.fields[key])
@@ -223,18 +227,24 @@ function ARC:CreateSessionChat(frame)
             RefreshPreview(panel, panel.session)
         end)
     end
-    panel.hint = Label(panel, 4, 141, 670, "GameFontNormalSmall")
+    panel.hint = I.UI.Font(frame,Label(panel,4,146,750),11)
+    I.UI.Color(panel.hint,"muted")
     local scroll = CreateFrame("ScrollFrame", "ARCSessionChatScroll", panel, "UIPanelScrollFrameTemplate")
-    scroll:SetPoint("TOPLEFT", 4, -165)
+    scroll:SetPoint("TOPLEFT",8,-180)
     scroll:SetPoint("BOTTOMRIGHT", -26, 42)
     panel.scroll = scroll
     frame.scrolls[#frame.scrolls+1] = scroll
     panel.child = CreateFrame("Frame", nil, scroll)
-    panel.child:SetSize(645, 1)
-    panel.preview = Label(panel.child, 0, 0, 645)
+    panel.child:SetSize(718,1)
+    panel.preview = I.UI.Font(frame,Label(panel.child,0,0,718),11)
     scroll:SetScrollChild(panel.child)
-    panel.status = Label(panel, 4, 350, 510)
-    panel.send = Button(532, 344, 144, function() ToggleSend(panel) end)
+    panel.status = I.UI.Label(frame,panel,11)
+    panel.status:SetPoint("BOTTOMLEFT",4,6)
+    panel.status:SetSize(577,34)
+    panel.status:SetWordWrap(true)
+    panel.send = Button(0,0,154,function() ToggleSend(panel) end)
+    panel.send:ClearAllPoints()
+    panel.send:SetPoint("BOTTOMRIGHT",-4,8)
     function panel:Refresh(session, automatic)
         if self.session ~= session and self.job then Stop(self) end
         if self.job or (automatic and self.session == session) then return end

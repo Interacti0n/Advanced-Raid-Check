@@ -327,7 +327,7 @@ local function start()
     return ARC.playerCheckFrame
 end
 local function contents(frame)
-    local lines = {}
+    local lines = {frame.playerName:GetText(), frame.profile:GetText(), frame.level:GetText(), frame.minimum:GetText()}
     for i = 1, frame.lineCount do lines[#lines + 1] = frame.lines[i].label.text .. ": " .. frame.lines[i].value.text end
     return table.concat(lines, "\n")
 end
@@ -409,13 +409,15 @@ test("non-group report shows ordered identity and only problem slots", function(
     assert(f.entry.gear.missingGems == 1 and #f.entry.gear.missingEnchants == 1)
     assert(f.entry.gear.issueCount == 3 and not f.entry.durPct)
     local text = contents(f)
-    for _, value in ipairs({ "Alice-Realm", "PLAYER", "GEAR CHECK", "Head:", "Shoulder:", "Below 450", "Missing enchant", "1 missing gem" }) do
+    for _, value in ipairs({ "Alice-Realm", "GEAR CHECK", "Head:", "Shoulder:", "Below 450", "Missing enchant", "1 missing gem" }) do
         assert(text:find(value, 1, true), value)
     end
     for _, value in ipairs({ "Flask of the Warm Sun", "Well Fed", "Off hand:", "Chest:", "Missing gems:", "UNVERIFIED" }) do
         assert(not text:find(value, 1, true), "Healthy/unneeded detail leaked: " .. value)
     end
-    assert(text:find("PLAYER") < text:find("GEAR CHECK"))
+    assert(text:find("Alice%-Realm") < text:find("GEAR CHECK"))
+    assert(f.playerName.parent == f and f.spec.texture[1] == "spec" and f.role:IsShown())
+    assert(f.level:GetText():find("496") and f.gearStatus:GetText()=="Gear issues: 3")
     assert(f.scroll.scrollChild == f.content and f.entry.gear.auditComplete)
     assert(clearCount == 0)
 end)
@@ -1535,7 +1537,29 @@ test("raid options and slash command update saved expectations and labels", func
     ARCRaidSetupEnabled:SetChecked(false)
     ARCRaidSetupEnabled.scripts.OnClick(ARCRaidSetupEnabled)
     assert(not ARC_DB.raidSetup.enabled)
+    assert(panel.setupStatus:GetText()==ARC:Text("Setup checks disabled"))
     assert(ARC:CreateRaidOptions() == panel)
+end)
+
+test("raid setup feedback follows the current difficulty and loot while options are visible",function()
+    start()
+    ARC_DB.raidSetup={enabled=true,difficulty=5,loot="master"}
+    local panel=ARC.raidOptionsPanel
+    local loot="group"
+    withGlobals({IsInRaid=function() return true end,GetLootMethod=function() return loot end,
+        GetInstanceInfo=function() return "Raid","raid",5 end},function()
+        panel:Show()
+        panel.refresh()
+        assert(panel.setupStatus:GetText():find("RAID SETUP MISMATCH",1,true))
+        loot="master"
+        panel.scripts.OnEvent(panel,"PARTY_LOOT_METHOD_CHANGED")
+        local text=panel.setupStatus:GetText()
+        assert(text:find("Raid setup OK",1,true) and not text:find("Click to configure",1,true))
+        loot=nil
+        panel.scripts.OnEvent(panel,"GROUP_ROSTER_UPDATE")
+        assert(panel.setupStatus:GetText():find("RAID SETUP UNVERIFIED",1,true))
+        panel:Hide()
+    end)
 end)
 
 test("raid setup banner is red on mismatch, updates on events and opens options", function()
@@ -2212,6 +2236,12 @@ test("ARC versions compare numerically and outdated peers are visible", function
     assert(ARC:CompareVersions("1.5.9", "1.6.0") == -1)
     assert(ARC:CompareVersions("1.6.0", "1.6.0") == 0)
     assert(ARC:CompareVersions("1.10.0", "1.6.0") == 1)
+    assert(ARC:CompareVersions("1.11.0-rc.1","1.10.1")==1)
+    assert(ARC:CompareVersions("1.11.0-rc.1","1.11.0")==-1)
+    assert(ARC:CompareVersions("1.11.0","1.11.0-rc.2")==1)
+    assert(ARC:CompareVersions("1.11.0-rc.10","1.11.0-rc.2")==1)
+    assert(ARC:CompareVersions("1.11.0-rc.0","1.11.0")==nil)
+    assert(ARC:CompareVersions(ARC.VERSION,ARC.VERSION)==0)
     assert(ARC:CompareVersions("custom", "1.6.0") == nil)
     menuStart(); ARC:Show()
     local entry = ARC.roster["Me-Realm"]
@@ -3056,20 +3086,36 @@ test("25-player trash activity survives a roster swap without scanning names per
     ARC_DB.sessions={}
 end)
 
-test("scrolling localized options validate trash limits atomically and preserve active policy", function()
-    assert(ARC.optionsPanel.scroll and ARCOptionsContent.height >= 800)
-    assert(ARCOptionsManual.parent == ARCOptionsContent and ARCOptionsTrashApply.skinned)
+test("tabbed localized options validate trash limits atomically and preserve active policy", function()
+    local panel=ARC.optionsPanel
+    panel.refresh()
+    assert(panel.version:GetText()==(ARC.IS_TEST_BUILD and ARC:Text("Test build %s",ARC.VERSION) or ARC.VERSION))
+    assert(panel.scroll.scrollChild==ARCOptionsContent and panel.pages.window.parent==ARCOptionsContent)
+    assert(ARCOptionsManual.parent==panel.pages.window and ARCOptionsTrashApply.skinned)
+    assert(panel.pages.window:IsShown() and panel.tabs.window.indicator:IsShown() and not panel.pages.raid:IsShown())
+    panel.scroll:SetVerticalScroll(85)
+    panel.tabs.raid.scripts.OnClick()
+    assert(panel.scroll:GetVerticalScroll()==0 and panel.pages.raid:IsShown() and not panel.pages.window:IsShown())
+    assert(ARCOptionsTrashApply.parent==panel.pages.raid and panel.tabs.raid.skinned and panel.tabs.raid.indicator:IsShown())
+    assert(ARCOptionsMinIlvl.parent==panel.pages.raid and ARCOptionsMinIlvlApply.parent==panel.pages.raid)
+    assert(ARCOptionsAutoSessions.parent==panel.pages.raid and ARCOptionsDemoRoster.parent==panel)
+    assert(ARCOptionsScale.parent==panel.pages.window and ARCOptionsOpacity.parent==panel.pages.window)
+    assert(ARCOptionsContent.height==panel.pages.raid.pageHeight)
     local original=ARC_DB.trashSettings
     ARC_DB.trashSettings={joinGrace=15,activeGap=7,reviveGrace=30}
     ARC.optionsPanel.refresh()
     ARCOptionsTrashjoinGrace:SetText("20"); ARCOptionsTrashactiveGap:SetText("0")
     ARCOptionsTrashApply.scripts.OnClick()
     assert(ARC_DB.trashSettings.joinGrace == 15 and ARC_DB.trashSettings.activeGap == 7)
+    ARCOptionsTrashactiveGap.scripts.OnEscapePressed()
+    assert(ARCOptionsTrashactiveGap:GetText()=="7" and not panel.trashMessage:GetText():find("No changes saved",1,true))
+    ARCOptionsTrashjoinGrace:SetText("20")
     ARCOptionsTrashactiveGap:SetText("9"); ARCOptionsTrashreviveGrace:SetText("45")
     ARCOptionsTrashApply.scripts.OnClick()
     assert(ARC_DB.trashSettings.joinGrace == 20 and ARC_DB.trashSettings.reviveGrace == 45)
     assert(ARC:SetLanguage("skSK") and ARC:Text("Appearance") == "Vzhľad")
     ARC:SetLanguage("enGB")
+    panel.tabs.window.scripts.OnClick()
     ARC_DB.trashSettings=original; ARC.optionsPanel.refresh()
 end)
 
@@ -4299,6 +4345,7 @@ test("manual chat sends exactly the preview, honors channel and recipient, never
             local lines=p.lines
             assert(#messages==before and not p.job)
             p.send.scripts.OnClick(); assert(#messages==before+1 and p.job)
+            assert(p.track:IsShown() and p.fill:IsShown() and p.fill.width==math.floor(566/#lines))
             assert(p.checks.dead.disabled and p.channels.SAY.disabled)
             p.channels["GUILD"].scripts.OnClick()
             session.members["Alice-Realm"].offlineSeconds=1234
@@ -4307,6 +4354,7 @@ test("manual chat sends exactly the preview, honors channel and recipient, never
             p.scripts.OnUpdate(p,5); assert(#messages==before+2)
             for i=3,#lines do p.scripts.OnUpdate(p,1) end
             assert(#messages==before+#lines and not p.job and not p.scripts.OnUpdate)
+            assert(not p.track:IsShown() and not p.fill:IsShown())
             assert(#backups-other==(channel=="SAY" and 0 or #lines-1))
             for i=1,#lines do
                 local message=messages[before+i]
@@ -4499,6 +4547,7 @@ test("parts match the visible sender and channel, tolerate reordering and refres
         local f=ARC.sharedReportFrame
         local report=f.report
         assert(f.status:GetText():find("Incomplete report",1,true) and report.received==1)
+        assert(f.progressFill.width==math.floor(134/3))
         incoming("Alice-Other",lines[2],"RAID")
         incoming("Alice",lines[2],"GUILD")
         incoming("Alice",lines[2].."|Hbad", "RAID")
@@ -4516,6 +4565,7 @@ test("parts match the visible sender and channel, tolerate reordering and refres
         assert(filter(first,"RAID",changed,"Alice")==nil and report.received==2)
         assert(filter(first,"RAID",lines[2],"Alice")==true)
         assert(report.received==3 and report.rowCount==36 and f.status:GetText()=="36/36 players · 3/3 messages")
+        assert(f.progressFill.width==134)
         assert(f.rows[3].cells[1]:GetText()=="Raider01" and f.rows[36].cells[1]:GetText()=="Raider34")
         local sort=f.headers[2]
         sort.scripts.OnClick(sort)
@@ -4606,6 +4656,11 @@ test("full shared reports page across columns, keep the player and translate wit
             assert(filter(frame,"WHISPER",lines[i],"Tester"))
         end
         assert(f.page==2 and f.next.disabled and not f.prev.disabled and f.scroll.scrollOffset==7)
+        local row=f.rows[1]
+        row.scripts.OnEnter(row)
+        assert(row.highlight:IsShown() and GameTooltip:IsOwned(row) and #GameTooltip.tooltipLines==#f.report.columns+2)
+        row.scripts.OnLeave(row)
+        assert(not GameTooltip:IsShown() and not row.highlight:IsShown())
         assert(f.report.rowCount==40 and f.rows[1].cells[1]:GetText()=="Alice")
         assert(f.rows[1].cells[2]:GetText()=="90%" and f.rows[1].cells[6]:GetText()=="0:10")
         assert(not f.headers[7]:IsShown() and f.rows[1].cells[7]:GetText()=="")
@@ -4815,6 +4870,49 @@ test("selected equipment details stay current, translated and readable in either
     end)
 end)
 end
+
+test("local and received reports share inclusive trash thresholds and leave missing observations neutral",function()
+    local tone=ARC.Internal.UI.IdleTone
+    assert(tone(nil)=="muted" and tone(-1)=="muted")
+    assert(tone(0)=="good" and tone(5)=="good")
+    assert(tone(6)=="warn" and tone(30)=="warn" and tone(31)=="bad")
+end)
+
+test("compact session window keeps headings visible and returns from history without stopping recording",function()
+    menuStart()
+    ARC_DB.sessions={}
+    withGlobals({IsInGroup=function() return true end, GetScreenWidth=function() return 720 end,
+        GetScreenHeight=function() return 540 end},function()
+        local f=ARC.sessionFrame
+        f.activeTab,f.historyOffset="players",0
+        ARC:ShowSessionReport()
+        assert(f.empty:IsShown() and not f.playersScroll:IsShown() and f.tabs.bosses.disabled)
+        assert(f.arcScale>0 and f.arcScale<1 and #f.metrics==6 and f.metrics[1].value:GetText()=="-")
+        local earlier={instance="Earlier",startedAt=time()-300,endedAt=time()-200,difficulty=5,members={},pulls={},loot={}}
+        ARC_DB.sessions={earlier}
+        assert(ARC:StartRaidSession())
+        local live=ARC.activeSession
+        ARC:RefreshSessionReport(live)
+        assert(f.playersHeader.parent==f and f.playersHeader:IsShown() and f.tabs.players.indicator:IsShown())
+        f.playersScroll:SetVerticalScroll(60)
+        f.playerSort="name"
+        local button=f.playersHeader.buttons[4]
+        button.scripts.OnClick(button)
+        assert(f.playerSort=="inactivePct" and f.playerSortDesc and button.indicator:IsShown())
+        assert(f.playersScroll:GetVerticalScroll()==0 and not f.playersHeader.buttons[1].indicator:IsShown())
+        f.previous.scripts.OnClick()
+        assert(f.selectedSession==earlier and f.toggle:GetText()==ARC:Text("View active session") and f.delete:IsShown())
+        f.toggle.scripts.OnClick()
+        assert(ARC.activeSession==live and f.selectedSession==live and not f.delete:IsShown() and not live.endedAt)
+        assert(f.toggle:GetText()==ARC:Text("End Session"))
+        f.tabs.bosses.scripts.OnClick()
+        assert(f.bossesHeader:IsShown() and not f.playersHeader:IsShown() and f.empty:IsShown())
+        assert(f.tabs.bosses.indicator:IsShown() and not f.tabs.players.indicator:IsShown())
+        f:Hide()
+        ARC:EndRaidSession("automatic")
+        ARC_DB.sessions={}
+    end)
+end)
 
 test("every Slovak and Czech translation preserves format arguments", function()
     local function formats(text)

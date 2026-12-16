@@ -9,7 +9,7 @@ replace a live 5.4.8 client, a private server's APIs or visual inspection.
 2. Confirm there is no Lua error and ARC reports the expected version.
 3. Open `/arc options`, change scale and toggle the minimap button.
 4. Verify the window with ElvUI both enabled and disabled when possible.
-5. Switch English/Slovak/Czech, scroll every settings group and test opacity,
+5. Switch English/Slovak/Czech, open both Options tabs and test opacity,
    random demo/exit and all three numeric trash limits. Verify a real ready
    check removes the preview and no demo player enters a session/export.
 
@@ -38,7 +38,8 @@ replace a live 5.4.8 client, a private server's APIs or visual inspection.
 
 1. Inspect a non-group player and open **ARC Check** from the title bar.
 2. Repeat using `/arc check` and a compatible player context menu.
-3. Confirm identity appears first and only problem/unverified items follow.
+3. Confirm identity stays visible above the scrolling list of problems and
+   unverified items. Check the minimum and average item levels separately.
 4. Hover each problem-item icon and compare the native tooltip with the actual
    inspected item, including gems, enchant and upgrades.
 5. Change target during a request. ARC must never show the new target's gear
@@ -80,6 +81,10 @@ of the recovery window is protected. A reload during a trash fight must retain
 confirmed time without charging an interrupted pack as **Missed**.
 Verify shared reports with and without ARC, including an interrupted transfer,
 localized column labels, chat filters, whisper recipients and ordinary item links.
+Check progress on both clients and hover a row with more than six statistics.
+On a small screen, scroll a full roster and sort it with the fixed headings.
+Browse an older report during a live raid. **View active session** must bring
+you back to the same recording without ending it. Repeat with ElvUI on and off.
 
 ## Developer checks
 

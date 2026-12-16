@@ -1879,98 +1879,142 @@ function ARC:GetSessionReportText(session)
     return BuildReport(session or self:GetReportSession())
 end
 
-local PLAYER_COLUMNS = {
-    { key="name", label="Player", x=0, width=112 },
-    { key="attendance", label="Attendance", x=112, width=80 },
-    { key="offline", label="Offline", x=192, width=66 },
-    { key="inactivePct", label="Trash idle", x=258, width=124 },
-    { key="missed", label="Missed", x=382, width=72 },
-    { key="pulls", label="Pulls", x=454, width=48 },
-    { key="deaths", label="Deaths", x=502, width=83 },
-    { key="failed", label="RC fails", x=585, width=60 },
-}
+local REPORT_WIDTH, REPORT_HEIGHT = 796, 616
+local TABLE_WIDTH, ROW_HEIGHT = REPORT_WIDTH - 52, 25
+local TABLE_TOP, HEADING_HEIGHT = 166, 32
 
-local BOSS_COLUMNS = {
-    { label="Boss", x=0, width=220 }, { label="Attempts", x=220, width=80 },
-    { label="Result", x=300, width=90 }, { label="Combat time", x=390, width=100 },
-    { label="First deaths", x=490, width=155 },
-}
+local function Columns(list)
+    local x = 0
+    for _,col in ipairs(list) do
+        col.x = x
+        x = x + col.width
+    end
+    return list
+end
 
-local LOOT_COLUMNS = {
-    { label="Player", x=0, width=245 }, { label="Boss items", x=245, width=90 },
-    { label="Of which bonus", x=335, width=100 }, { label="Empty rolls", x=435, width=110 },
-    { label="Trash epics", x=545, width=100 },
-}
+local PLAYER_COLUMNS = Columns({
+    { key="name", label="Player", width=122 },
+    { key="attendance", label="Attendance", width=96 },
+    { key="offline", label="Offline", width=78 },
+    { key="inactivePct", label="Trash idle", width=140 },
+    { key="missed", label="Missed", width=75 },
+    { key="pulls", label="Pulls", width=52 },
+    { key="deaths", label="Deaths", width=99 },
+    { key="failed", label="RC fails", width=82 },
+})
+
+local BOSS_COLUMNS = Columns({
+    { label="Boss", width=242 }, { label="Attempts", width=88 },
+    { label="Result", width=110 }, { label="Combat time", width=112 },
+    { label="First deaths", width=192 },
+})
+
+local LOOT_COLUMNS = Columns({
+    { label="Player", width=234 }, { label="Boss items", width=126 },
+    { label="Of which bonus", width=138 }, { label="Empty rolls", width=120 },
+    { label="Trash epics", width=126 },
+})
+
 
 local function SetCell(cell, text, r, g, b)
     cell:SetText(text or "")
     cell:SetTextColor(r or 0.9, g or 0.9, b or 0.9)
 end
 
-local function CreateCells(row, columns)
+local function CreateCells(frame, row, columns)
     row.cells = {}
+    row:SetSize(TABLE_WIDTH,ROW_HEIGHT)
+    row.bg = I.UI.Band(row,1,1,1,1)
+    row.bg:SetAllPoints()
+    I.UI.HoverRow(row)
     for index, column in ipairs(columns) do
-        local cell = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        cell:SetPoint("LEFT", row, "LEFT", column.x + 4, 0)
-        cell:SetWidth(column.width - 8)
-        cell:SetJustifyH(index == 1 and "LEFT" or "CENTER")
+        local cell = I.UI.Label(frame,row,11,index==1 and "LEFT" or "CENTER")
+        cell:SetPoint("LEFT",row,"LEFT",column.x+4,0)
+        cell:SetWidth(column.width-8)
         row.cells[index] = cell
     end
 end
 
+local function PlaceRow(row, index, detail, expanded)
+    if row.arcIndex ~= index then
+        row:ClearAllPoints()
+        row:SetPoint("TOPLEFT",0,-((index-1)*ROW_HEIGHT))
+        row.arcIndex = index
+    end
+    if detail then row.bg:SetVertexColor(0.28,0.54,0.68,0.11)
+    elseif expanded then row.bg:SetVertexColor(0.22,0.72,0.65,0.22)
+    else row.bg:SetVertexColor(1,1,1,index%2==0 and 0.055 or 0.015) end
+end
+
+-- Headers are siblings of their scroll frames and stay visible on long raids.
 local function EnsureHeader(frame, kind, columns)
     local key = kind .. "Header"
-    if frame[key] then
-        for index, button in ipairs(frame[key].buttons or {}) do
-            button.label:SetText(L(columns[index].label))
+    local header = frame[key]
+    if not header then
+        header = CreateFrame("Frame", nil, frame)
+        header:SetSize(TABLE_WIDTH,HEADING_HEIGHT)
+        header:SetPoint("TOPLEFT",18,-TABLE_TOP)
+        header.bg = I.UI.Band(header,0.18,0.27,0.32,0.66)
+        header.bg:SetAllPoints()
+        header.buttons = {}
+        for index, column in ipairs(columns) do
+            local button = CreateFrame("Button",nil,header)
+            button:SetPoint("TOPLEFT",column.x,0)
+            button:SetSize(column.width,HEADING_HEIGHT)
+            local label = I.UI.Label(frame,button,11,index==1 and "LEFT" or "CENTER")
+            label:SetPoint("TOPLEFT",4,0)
+            label:SetPoint("BOTTOMRIGHT",-4,0)
+            label:SetWordWrap(true)
+            I.UI.Color(label,"muted")
+            button.label = label
+            if column.key then
+                local sortKey = column.key
+                button:SetScript("OnClick",function()
+                    if frame.playerSort == sortKey then frame.playerSortDesc = not frame.playerSortDesc
+                    else frame.playerSort,frame.playerSortDesc = sortKey,sortKey ~= "name" end
+                    frame.playersScroll:SetVerticalScroll(0)
+                    ARC:RefreshSessionReport()
+                end)
+            else button:EnableMouse(false) end
+            header.buttons[index] = button
         end
-        return frame[key]
+        frame[key] = header
     end
-    local header = CreateFrame("Frame", nil, frame[kind .. "Child"])
-    header:SetSize(645, 24)
-    header.bg = header:CreateTexture(nil, "BACKGROUND")
-    header.bg:SetAllPoints()
-    header.bg:SetTexture(1, 1, 1, 0.1)
-    header.buttons = {}
-    for index, column in ipairs(columns) do
-        local button = CreateFrame("Button", nil, header)
-        button:SetPoint("TOPLEFT", column.x, 0)
-        button:SetSize(column.width, 24)
-        local label = button:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        label:SetAllPoints()
-        label:SetJustifyH(index == 1 and "LEFT" or "CENTER")
-        label:SetText(L(column.label))
-        button.label = label
-        if kind == "players" then
-            local sortColumn = column.key
-            button:SetScript("OnClick", function()
-                local newKey = sortColumn
-                if frame.playerSort == newKey then frame.playerSortDesc = not frame.playerSortDesc
-                else frame.playerSort, frame.playerSortDesc = newKey, newKey ~= "name" end
-                ARC:RefreshSessionReport()
-            end)
-        end
-        header.buttons[index] = button
+    for index,button in ipairs(header.buttons) do
+        local column = columns[index]
+        if column.key then
+            I.UI.SortHeader(button,L(column.label),column.key==(frame.playerSort or "name"),frame.playerSortDesc)
+        else button.label:SetText(L(column.label)) end
     end
-    frame[key] = header
-    return header
+    header:Show()
 end
+
+local function CellHover(row, button, show)
+    button:SetScript("OnEnter", function(self)
+        row.highlight:Show()
+        show(self)
+    end)
+    local function Leave(self)
+        row.highlight:Hide()
+        I.UI.HideTooltip(self)
+    end
+    button:SetScript("OnLeave",Leave)
+    button:SetScript("OnHide",Leave)
+end
+
 
 local function EnsurePlayerRow(frame, index)
     frame.playerRows = frame.playerRows or {}
     local row = frame.playerRows[index]
     if row then return row end
     row = CreateFrame("Frame", nil, frame.playersChild)
-    row:SetSize(645, 23)
-    row.bg = row:CreateTexture(nil, "BACKGROUND")
-    row.bg:SetAllPoints()
-    row.bg:SetTexture(1, 1, 1, index % 2 == 0 and 0.045 or 0.02)
-    CreateCells(row, PLAYER_COLUMNS)
+    CreateCells(frame,row,PLAYER_COLUMNS)
+    PlaceRow(row,index)
     local idleHover = CreateFrame("Frame", nil, row)
     idleHover:SetPoint("TOPLEFT", row, "TOPLEFT", PLAYER_COLUMNS[4].x, 0)
-    idleHover:SetSize(PLAYER_COLUMNS[4].width + PLAYER_COLUMNS[5].width, 23)
+    idleHover:SetSize(PLAYER_COLUMNS[4].width + PLAYER_COLUMNS[5].width, ROW_HEIGHT)
     idleHover:EnableMouse(true)
-    idleHover:SetScript("OnEnter", function(self)
+    CellHover(row,idleHover,function(self)
         local member = row.member
         if not member then return end
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
@@ -1987,13 +2031,12 @@ local function EnsurePlayerRow(frame, index)
         GameTooltip:AddLine(L("Only full packs with at least %ds to participate.", row.joinGrace), 0.8, 0.8, 0.8)
         GameTooltip:Show()
     end)
-    idleHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
     row.idleHover = idleHover
     local deathHover = CreateFrame("Frame", nil, row)
     deathHover:SetPoint("TOPLEFT", row, "TOPLEFT", PLAYER_COLUMNS[7].x, 0)
-    deathHover:SetSize(PLAYER_COLUMNS[7].width, 23)
+    deathHover:SetSize(PLAYER_COLUMNS[7].width, ROW_HEIGHT)
     deathHover:EnableMouse(true)
-    deathHover:SetScript("OnEnter", function(self)
+    CellHover(row,deathHover,function(self)
         local member = self.owner.member
         if not member then return end
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
@@ -2009,14 +2052,13 @@ local function EnsurePlayerRow(frame, index)
         GameTooltip:AddLine(L("Includes ghost time until revival. Offline time is separate."), 0.75, 0.75, 0.75)
         GameTooltip:Show()
     end)
-    deathHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
     deathHover.owner = row
     row.deathHover = deathHover
     local readyHover = CreateFrame("Frame", nil, row)
     readyHover:SetPoint("TOPLEFT", row, "TOPLEFT", PLAYER_COLUMNS[8].x, 0)
-    readyHover:SetSize(PLAYER_COLUMNS[8].width, 23)
+    readyHover:SetSize(PLAYER_COLUMNS[8].width, ROW_HEIGHT)
     readyHover:EnableMouse(true)
-    readyHover:SetScript("OnEnter", function(self)
+    CellHover(row,readyHover,function(self)
         if not row.member then return end
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
         GameTooltip:ClearLines()
@@ -2024,7 +2066,6 @@ local function EnsurePlayerRow(frame, index)
         GameTooltip:AddLine(ReadyDetail(row.member), 0.9, 0.9, 0.9)
         GameTooltip:Show()
     end)
-    readyHover:SetScript("OnLeave", function() GameTooltip:Hide() end)
     row.readyHover = readyHover
     frame.playerRows[index] = row
     return row
@@ -2056,6 +2097,7 @@ function ARC:GetSessionPlayerRows(session, sortKey, descending)
         local av, bv = a.values[sortKey], b.values[sortKey]
         if av == bv and a.values.name == b.values.name then return a.key < b.key end
         if av == bv then return a.values.name < b.values.name end
+        if av == -1 or bv == -1 then return bv == -1 end
         if descending then return av > bv end
         return av < bv
     end)
@@ -2063,35 +2105,25 @@ function ARC:GetSessionPlayerRows(session, sortKey, descending)
 end
 
 local function RenderPlayers(frame, session)
-    local header = EnsureHeader(frame, "players", PLAYER_COLUMNS)
-    header:ClearAllPoints()
-    header:SetPoint("TOPLEFT", 0, 0)
-    header:Show()
-    local sortKey, descending = frame.playerSort or "name", frame.playerSortDesc
-    local rows = ARC:GetSessionPlayerRows(session, sortKey, descending)
-    for index, button in ipairs(header.buttons or {}) do
-        local column = PLAYER_COLUMNS[index]
-        button.label:SetText(L(column.label) .. (column.key == sortKey and (descending and " v" or " ^") or ""))
-    end
+    EnsureHeader(frame,"players",PLAYER_COLUMNS)
+    local rows = ARC:GetSessionPlayerRows(session,frame.playerSort,frame.playerSortDesc)
     for index, data in ipairs(rows) do
         local row = EnsurePlayerRow(frame, index)
+        if row.member ~= data.member then
+            I.UI.HideTooltip(row.idleHover)
+            I.UI.HideTooltip(row.deathHover)
+            I.UI.HideTooltip(row.readyHover)
+        end
         row.member, row.session = data.member, session
         row.joinGrace = ARC:GetTrashSettings(session).joinGrace
-        row:ClearAllPoints()
-        row:SetPoint("TOPLEFT", 0, -(index * 23 + 1))
         local v, classColor = data.values, data.member.class and RAID_CLASS_COLORS and RAID_CLASS_COLORS[data.member.class]
         SetCell(row.cells[1], v.name, classColor and classColor.r or 1, classColor and classColor.g or 1, classColor and classColor.b or 1)
         SetCell(row.cells[2], v.attendance .. "%")
         SetCell(row.cells[3], FormatDuration(v.offline))
-        if v.inactivePct < 0 then
-            SetCell(row.cells[4], v.inactive > 0 and (FormatDuration(v.inactive) .. "  -") or "-")
-        elseif v.inactivePct <= 5 then
-            SetCell(row.cells[4], FormatDuration(v.inactive) .. "  " .. v.inactivePct .. "%", 0.25, 1, 0.25)
-        elseif v.inactivePct <= 30 then
-            SetCell(row.cells[4], FormatDuration(v.inactive) .. "  " .. v.inactivePct .. "%", 1, 0.82, 0.15)
-        else
-            SetCell(row.cells[4], FormatDuration(v.inactive) .. "  " .. v.inactivePct .. "%", 1, 0.2, 0.2)
-        end
+        local idle = v.inactivePct >= 0 and (FormatDuration(v.inactive) .. "  " .. v.inactivePct .. "%")
+            or v.inactive > 0 and (FormatDuration(v.inactive) .. "  -") or "-"
+        row.cells[4]:SetText(idle)
+        I.UI.Color(row.cells[4],I.UI.IdleTone(v.inactivePct))
         if v.missed < 0 then SetCell(row.cells[5], "-")
         else
             local highlight = data.member.trashPacks >= 3 and v.missed > 0
@@ -2100,12 +2132,12 @@ local function RenderPlayers(frame, session)
         end
         SetCell(row.cells[6], tostring(v.pulls))
         SetCell(row.cells[7], tostring(v.deaths) .. (v.dead and ("  " .. Clock(v.dead)) or ""))
-        SetCell(row.cells[8], v.failed < 0 and "-" or (v.failed .. "/" .. data.member.readyAttempts),
-            v.failed > 0 and 1 or 0.9, v.failed > 0 and 0.7 or 0.9, v.failed > 0 and 0.3 or 0.9)
+        row.cells[8]:SetText(v.failed < 0 and "-" or (v.failed .. "/" .. data.member.readyAttempts))
+        I.UI.Color(row.cells[8],v.failed < 0 and "muted" or v.failed > 0 and "warn" or "normal")
         row:Show()
     end
     for index = #rows + 1, #(frame.playerRows or {}) do frame.playerRows[index]:Hide() end
-    frame.playersChild:SetHeight(math.max(1, (#rows + 1) * 23 + 4))
+    frame.playersChild:SetHeight(math.max(1, #rows * ROW_HEIGHT))
 end
 
 local function AggregateBosses(session)
@@ -2146,10 +2178,7 @@ local function EnsureBossRow(frame, index)
     local row = frame.bossRows[index]
     if row then return row end
     row = CreateFrame("Button", nil, frame.bossesChild)
-    row:SetSize(645, 23)
-    row.bg = row:CreateTexture(nil, "BACKGROUND")
-    row.bg:SetAllPoints()
-    CreateCells(row, BOSS_COLUMNS)
+    CreateCells(frame,row,BOSS_COLUMNS)
     row:SetScript("OnClick", function(self)
         if not self.bossKey then return end
         if frame.expandedBoss == self.bossKey then frame.expandedBoss = nil
@@ -2161,18 +2190,13 @@ local function EnsureBossRow(frame, index)
 end
 
 local function RenderBosses(frame, session)
-    local header = EnsureHeader(frame, "bosses", BOSS_COLUMNS)
-    header:ClearAllPoints()
-    header:SetPoint("TOPLEFT", 0, 0)
-    header:Show()
+    EnsureHeader(frame, "bosses", BOSS_COLUMNS)
     local line = 0
     for _, boss in ipairs(AggregateBosses(session)) do
         line = line + 1
         local row = EnsureBossRow(frame, line)
         row.bossKey = boss.key
-        row:ClearAllPoints()
-        row:SetPoint("TOPLEFT", 0, -(line * 23 + 1))
-        row.bg:SetTexture(1, 1, 1, line % 2 == 0 and 0.05 or 0.025)
+        PlaceRow(row,line,false,frame.expandedBoss==boss.key)
         SetCell(row.cells[1], (frame.expandedBoss == boss.key and "- " or "+ ") .. boss.name)
         SetCell(row.cells[2], tostring(boss.attempts))
         SetCell(row.cells[3], L(boss.kills > 0 and "KILL" or "PROGRESS"), boss.kills > 0 and 0.25 or 1, boss.kills > 0 and 1 or 0.82, boss.kills > 0 and 0.25 or 0.15)
@@ -2184,12 +2208,13 @@ local function RenderBosses(frame, session)
                 line = line + 1
                 local detail = EnsureBossRow(frame, line)
                 detail.bossKey = nil
-                detail:ClearAllPoints()
-                detail:SetPoint("TOPLEFT", 0, -(line * 23 + 1))
-                detail.bg:SetTexture(0.2, 0.6, 1, 0.06)
+                PlaceRow(detail,line,true)
                 SetCell(detail.cells[1], "    #" .. attempt)
                 SetCell(detail.cells[2], "")
-                SetCell(detail.cells[3], L(PullResult(pull, "STOPPED")))
+                local result = PullResult(pull,"STOPPED")
+                SetCell(detail.cells[3], L(result))
+                I.UI.Color(detail.cells[3],result=="KILL" and "good" or result=="WIPE" and "bad"
+                    or result=="IN PROGRESS" and "warn" or "muted")
                 SetCell(detail.cells[4], FormatDuration(PullDuration(pull)))
                 local death = pull.firstDeath and (pull.firstDeath.name .. " @ " .. FormatDuration(pull.firstDeath.at)) or "-"
                 SetCell(detail.cells[5], death)
@@ -2198,7 +2223,7 @@ local function RenderBosses(frame, session)
         end
     end
     for index = line + 1, #(frame.bossRows or {}) do frame.bossRows[index]:Hide() end
-    frame.bossesChild:SetHeight(math.max(1, (line + 1) * 23 + 4))
+    frame.bossesChild:SetHeight(math.max(1, line * ROW_HEIGHT))
 end
 
 local function EnsureLootRow(frame, index)
@@ -2206,12 +2231,9 @@ local function EnsureLootRow(frame, index)
     local row = frame.lootRows[index]
     if row then return row end
     row = CreateFrame("Button", nil, frame.lootChild)
-    row:SetSize(645, 23)
-    row.bg = row:CreateTexture(nil, "BACKGROUND")
-    row.bg:SetAllPoints()
-    CreateCells(row, LOOT_COLUMNS)
+    CreateCells(frame,row,LOOT_COLUMNS)
 
-    row.detailSource = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.detailSource = I.UI.Label(frame,row,11)
     row.detailSource:SetPoint("LEFT", row, "LEFT", 16, 0)
     row.detailSource:SetWidth(174)
     row.detailSource:SetJustifyH("LEFT")
@@ -2223,13 +2245,13 @@ local function EnsureLootRow(frame, index)
     row.itemTexture:SetAllPoints()
     row.itemTexture:SetDrawLayer("ARTWORK", 7)
     row.itemTexture:SetAlpha(1)
-    row.detailName = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.detailName = I.UI.Label(frame,row,11)
     row.detailName:SetPoint("LEFT", row, "LEFT", 220, 0)
-    row.detailName:SetWidth(294)
+    row.detailName:SetWidth(332)
     row.detailName:SetJustifyH("LEFT")
-    row.detailTags = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    row.detailTags:SetPoint("LEFT", row, "LEFT", 520, 0)
-    row.detailTags:SetWidth(121)
+    row.detailTags = I.UI.Label(frame,row,11)
+    row.detailTags:SetPoint("LEFT", row, "LEFT", 558, 0)
+    row.detailTags:SetWidth(180)
     row.detailTags:SetJustifyH("LEFT")
     row.itemButton:SetScript("OnEnter", function(self)
         if not self.itemLink then return end
@@ -2239,7 +2261,8 @@ local function EnsureLootRow(frame, index)
         if not ok then GameTooltip:AddLine(L("Item tooltip unavailable."), 1, 0.78, 0.2) end
         GameTooltip:Show()
     end)
-    row.itemButton:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    row.itemButton:SetScript("OnLeave", I.UI.HideTooltip)
+    row.itemButton:SetScript("OnHide", I.UI.HideTooltip)
     row.itemButton:SetScript("OnClick", function(self)
         if self.itemLink and IsShiftKeyDown and IsShiftKeyDown() and ChatEdit_InsertLink then
             pcall(ChatEdit_InsertLink, self.itemLink)
@@ -2269,7 +2292,7 @@ end
 
 local function LootItemName(entry)
     return entry.itemName or (entry.itemLink and entry.itemLink:match("|h%[(.-)%]|h")) or
-        (entry.itemID and ("Item " .. entry.itemID)) or "Bonus roll - no item"
+        (entry.itemID and ("Item " .. entry.itemID)) or L("Bonus roll - no item")
 end
 
 local function LootItemColor(entry)
@@ -2283,10 +2306,7 @@ local function LootItemColor(entry)
 end
 
 local function RenderLoot(frame, session)
-    local header = EnsureHeader(frame, "loot", LOOT_COLUMNS)
-    header:ClearAllPoints()
-    header:SetPoint("TOPLEFT", 0, 0)
-    header:Show()
+    EnsureHeader(frame, "loot", LOOT_COLUMNS)
     local grouped = GroupLoot(session)
     local members = {}
     for key, member in pairs(session.members or {}) do members[#members + 1] = { key=key, member=member } end
@@ -2301,12 +2321,10 @@ local function RenderLoot(frame, session)
         line = line + 1
         local row = EnsureLootRow(frame, line)
         SetLootRowMode(row, false)
-        row.playerKey = data.key
-        row:ClearAllPoints()
-        row:SetPoint("TOPLEFT", 0, -(line * 23 + 1))
-        row.bg:SetTexture(1, 1, 1, line % 2 == 0 and 0.05 or 0.025)
+        row.playerKey = #playerLoot > 0 and data.key or nil
+        PlaceRow(row,line,false,frame.expandedLootPlayer==data.key)
         local classColor = data.member.class and RAID_CLASS_COLORS and RAID_CLASS_COLORS[data.member.class]
-        SetCell(row.cells[1], (frame.expandedLootPlayer == data.key and "- " or "+ ") ..
+        SetCell(row.cells[1], (#playerLoot == 0 and "   " or frame.expandedLootPlayer == data.key and "- " or "+ ") ..
             (data.member.name or data.key), classColor and classColor.r or 1,
             classColor and classColor.g or 1, classColor and classColor.b or 1)
         local boss, bonusItems, bonusEmpty, trash = LootCounts(playerLoot)
@@ -2322,11 +2340,10 @@ local function RenderLoot(frame, session)
                 local detail = EnsureLootRow(frame, line)
                 SetLootRowMode(detail, true)
                 detail.playerKey = nil
-                detail:ClearAllPoints()
-                detail:SetPoint("TOPLEFT", 0, -(line * 23 + 1))
-                detail.bg:SetTexture(0.2, 0.6, 1, 0.05)
+                PlaceRow(detail,line,true)
                 local timeText = date and date("%H:%M", entry.at or 0) or "?"
                 SetCell(detail.detailSource, timeText .. "  " .. LootSource(entry), 0.72, 0.82, 1)
+                if detail.itemButton.itemLink ~= entry.itemLink then I.UI.HideTooltip(detail.itemButton) end
                 detail.itemButton.itemLink = entry.itemLink
                 detail.itemTexture:SetTexture(entry.texture or (entry.itemLink and
                     "Interface\\Icons\\INV_Misc_QuestionMark" or "Interface\\Icons\\INV_Misc_Coin_01"))
@@ -2334,7 +2351,7 @@ local function RenderLoot(frame, session)
                 local name = LootItemName(entry) .. ((entry.quantity or 1) > 1 and (" x" .. entry.quantity) or "")
                 SetCell(detail.detailName, name, r, g, b)
                 local tags = LootTags(entry)
-                if entry.metadataPending then tags = tags ~= "" and (tags .. " / Loading") or "Loading" end
+                if entry.metadataPending then tags = (tags ~= "" and tags .. " / " or "") .. L("Loading") end
                 SetCell(detail.detailTags, tags, 1, 0.82, 0.2)
                 detail:Show()
             end
@@ -2344,12 +2361,21 @@ local function RenderLoot(frame, session)
         SetLootRowMode(frame.lootRows[index], false)
         frame.lootRows[index]:Hide()
     end
-    frame.lootChild:SetHeight(math.max(1, (line + 1) * 23 + 4))
+    frame.lootChild:SetHeight(math.max(1, line * ROW_HEIGHT))
 end
 
+local METRICS = {"Duration","Bosses killed","Pulls","Ready checks","Boss time","Trash time"}
+local TAB_HINTS = {
+    players="Click a column to sort. Hover trash, deaths or RC for details.",
+    bosses="Click a boss to see each attempt.",
+    loot="Expand a player. Hover an item or Shift-click its icon.",
+    chat="Review the destination and preview before sending.",
+}
+
 local function BuildSessionFrame()
+    local UI = I.UI
     local frame = CreateFrame("Frame", "ARCSessionReportFrame", UIParent)
-    frame:SetSize(720, 560)
+    frame:SetSize(REPORT_WIDTH,REPORT_HEIGHT)
     frame:SetPoint("CENTER")
     frame:SetFrameStrata("HIGH")
     frame:SetClampedToScreen(true)
@@ -2358,30 +2384,66 @@ local function BuildSessionFrame()
     frame:RegisterForDrag("LeftButton")
     frame:SetScript("OnDragStart", function(self) self:StartMoving() end)
     frame:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
-    if frame.SetBackdrop then
-        frame:SetBackdrop({ bgFile="Interface\\DialogFrame\\UI-DialogBox-Background", edgeFile="Interface\\DialogFrame\\UI-DialogBox-Border", edgeSize=24,
-            insets={left=8,right=8,top=8,bottom=8} })
-        frame:SetBackdropColor(0, 0, 0, 0.9)
-    end
-    local title = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    title:SetPoint("TOPLEFT", 18, -16)
+    if UISpecialFrames then table.insert(UISpecialFrames,frame:GetName()) end
+    local title = UI.Title(frame)
+    title:SetWidth(370)
     title:SetText(L("ARC - Raid Session Report"))
-    local close = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
-    close:SetPoint("TOPRIGHT", -4, -4)
-    frame.closeButton = close
-    local summary = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    summary:SetPoint("TOPLEFT", 18, -46)
-    summary:SetWidth(674)
-    summary:SetHeight(54)
-    summary:SetJustifyH("LEFT")
-    frame.summary = summary
+    frame.closeButton = CreateFrame("Button",nil,frame,"UIPanelCloseButton")
+    frame.closeButton:SetPoint("TOPRIGHT",-4,-4)
+    frame.closeButton:SetScript("OnClick",function() frame:Hide() end)
+
+    frame.summary = UI.Label(frame,frame,13)
+    frame.summary:SetPoint("TOPLEFT",18,-48)
+    frame.summary:SetWidth(594)
+    UI.Color(frame.summary,"normal")
+    frame.dates = UI.Label(frame,frame,11)
+    frame.dates:SetPoint("TOPLEFT",18,-68)
+    frame.dates:SetWidth(594)
+    UI.Color(frame.dates,"muted")
+    frame.sessionState = UI.Label(frame,frame,12,"RIGHT")
+    frame.sessionState:SetPoint("TOPRIGHT",-18,-53)
+    frame.sessionState:SetWidth(157)
+    frame.metrics = {}
+    local strip = UI.Strip(frame,88,42)
+    local slot = (REPORT_WIDTH-28)/#METRICS
+    for i=1,#METRICS do
+        local label = UI.Label(frame,frame,11,"CENTER")
+        label:SetPoint("TOPLEFT",14+slot*(i-1),-92)
+        label:SetWidth(slot)
+        UI.Color(label,"muted")
+        local value = UI.Label(frame,frame,13,"CENTER")
+        value:SetPoint("TOPLEFT",14+slot*(i-1),-109)
+        value:SetWidth(slot)
+        UI.Color(value,i==2 and "good" or "normal")
+        frame.metrics[i] = {label=label,value=value}
+        if i>1 then
+            local divider = UI.Band(frame,0.56,0.72,0.78,0.17)
+            divider:SetPoint("TOPLEFT",strip,"TOPLEFT",2+slot*(i-1),-7)
+            divider:SetSize(1,28)
+        end
+    end
+    frame.empty = UI.Label(frame,frame,13,"CENTER")
+    frame.empty:SetPoint("CENTER",0,-36)
+    frame.empty:SetWidth(660)
+    frame.empty:SetWordWrap(true)
+    UI.Color(frame.empty,"muted")
+    frame.hint = UI.Label(frame,frame,11,"CENTER")
+    frame.hint:SetPoint("BOTTOM",0,6)
+    frame.hint:SetSize(390,40)
+    frame.hint:SetWordWrap(true)
+    UI.Color(frame.hint,"muted")
+    local rule = UI.Band(frame,0.36,0.49,0.53,0.42)
+    rule:SetPoint("BOTTOMLEFT",14,48)
+    rule:SetPoint("BOTTOMRIGHT",-14,48)
+    rule:SetHeight(1)
+    frame.tableTop = TABLE_TOP
 
     local function CreateTableScroll(name)
         local scroll = CreateFrame("ScrollFrame", name, frame, "UIPanelScrollFrameTemplate")
-        scroll:SetPoint("TOPLEFT", 18, -132)
+        scroll:SetPoint("TOPLEFT",18,-(TABLE_TOP+HEADING_HEIGHT+1))
         scroll:SetPoint("BOTTOMRIGHT", -34, 52)
         local child = CreateFrame("Frame", nil, scroll)
-        child:SetSize(645, 1)
+        child:SetSize(TABLE_WIDTH, 1)
         scroll:SetScrollChild(child)
         return scroll, child
     end
@@ -2389,10 +2451,10 @@ local function BuildSessionFrame()
     frame.bossesScroll, frame.bossesChild = CreateTableScroll("ARCSessionBossesScroll")
     frame.lootScroll, frame.lootChild = CreateTableScroll("ARCSessionLootScroll")
     local scroll = CreateFrame("ScrollFrame", "ARCSessionExportScroll", frame, "UIPanelScrollFrameTemplate")
-    scroll:SetPoint("TOPLEFT", 18, -132)
+    scroll:SetPoint("TOPLEFT", 18, -TABLE_TOP)
     scroll:SetPoint("BOTTOMRIGHT", -34, 52)
     local edit = CreateFrame("EditBox", nil, scroll)
-    edit:SetWidth(645)
+    edit:SetWidth(TABLE_WIDTH)
     edit:SetMultiLine(true)
     edit:SetAutoFocus(false)
     edit:SetFontObject(GameFontHighlightSmall)
@@ -2403,23 +2465,30 @@ local function BuildSessionFrame()
     -- through a transparent FontString instead; it uses the same width/font
     -- and keeps the EditBox tall enough for the scroll frame.
     local measure = frame:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-    measure:SetPoint("TOPLEFT", frame, "TOPLEFT", 18, -132)
-    measure:SetWidth(645)
+    measure:SetPoint("TOPLEFT", frame, "TOPLEFT", 18, -TABLE_TOP)
+    measure:SetWidth(TABLE_WIDTH)
     measure:SetJustifyH("LEFT")
     measure:SetWordWrap(true)
     measure:SetAlpha(0)
     frame.textMeasure = measure
 
     frame.activeTab = "players"
+    frame.playerSort,frame.playerSortDesc = "name",false
     frame.tabs = {}
     local function AddTab(key, label, anchor, x)
         local button = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
-        button:SetSize(92, 22)
+        button:SetSize(106,25)
+        button.indicator = UI.Indicator(button)
         if anchor then button:SetPoint("LEFT", anchor, "RIGHT", x or 6, 0)
-        else button:SetPoint("TOPLEFT", 18, -103) end
+        else button:SetPoint("TOPLEFT",18,-136) end
         button:SetText(L(label))
         button.localeLabel = label
-        button:SetScript("OnClick", function() frame.activeTab = key; ARC:RefreshSessionReport() end)
+        button:SetScript("OnClick",function()
+            if frame.activeTab == key then return end
+            edit:ClearFocus()
+            frame.activeTab = key
+            ARC:RefreshSessionReport()
+        end)
         frame.tabs[key] = button
         return button
     end
@@ -2429,20 +2498,24 @@ local function BuildSessionFrame()
     local exportTab = AddTab("export", "Export", lootTab, 6)
 
     frame.toggle = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
-    frame.toggle:SetSize(130, 22)
-    frame.toggle:SetPoint("BOTTOMLEFT", 18, 18)
+    frame.toggle:SetSize(175,24)
+    frame.toggle:SetPoint("BOTTOMLEFT",18,13)
     frame.toggle:SetScript("OnClick", function()
+        if ARC:IsSessionActive() and frame.selectedSession ~= ARC.activeSession then
+            ARC:RefreshSessionReport(ARC.activeSession)
+            return
+        end
         if ARC:IsSessionActive() then ARC:EndRaidSession() else ARC:StartRaidSession() end
         ARC:RefreshSessionReport(ARC:GetReportSession(0))
     end)
     frame.select = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
-    frame.select:SetSize(150, 22)
+    frame.select:SetSize(232,24)
     frame.select:SetPoint("LEFT", frame.toggle, "RIGHT", 10, 0)
     frame.select:SetText(L("Select All for Copy"))
     frame.select:SetScript("OnClick", function() edit:SetFocus(); edit:HighlightText() end)
     frame.previous = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
-    frame.previous:SetSize(76, 22)
-    frame.previous:SetPoint("LEFT", frame.select, "RIGHT", 10, 0)
+    frame.previous:SetSize(128,24)
+    frame.previous:SetPoint("TOPRIGHT",-250,-9)
     frame.previous:SetText(L("Previous"))
     frame.previous:SetScript("OnClick", function()
         local nextOffset = (frame.historyOffset or 0) + 1
@@ -2450,20 +2523,21 @@ local function BuildSessionFrame()
         if older then ARC:RefreshSessionReport(older) end
     end)
     frame.next = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
-    frame.next:SetSize(62, 22)
+    frame.next:SetSize(95,24)
     frame.next:SetPoint("LEFT", frame.previous, "RIGHT", 8, 0)
     frame.next:SetText(L("Next"))
     frame.next:SetScript("OnClick", function()
         ARC:RefreshSessionReport(ARC:GetReportSession(math.max(0, (frame.historyOffset or 0) - 1)))
     end)
     frame.refresh = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
-    frame.refresh:SetSize(70, 22)
+    frame.refresh:SetSize(94,24)
     frame.refresh:SetPoint("LEFT", frame.next, "RIGHT", 8, 0)
     frame.refresh:SetText(L("Refresh"))
     frame.refresh:SetScript("OnClick", function() ARC:RefreshSessionReport() end)
     frame.delete = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
-    frame.delete:SetSize(110, 22)
-    frame.delete:SetPoint("LEFT", frame.refresh, "RIGHT", 8, 0)
+    frame.delete:SetSize(155,24)
+    frame.delete:SetPoint("BOTTOMRIGHT",-18,13)
+    UI.Indicator(frame.delete,"bad")
     frame.delete:SetText(L("Delete Report"))
     frame.delete:SetScript("OnClick", function()
         ARC:RequestDeleteRaidSession(frame.selectedSession)
@@ -2477,8 +2551,12 @@ local function BuildSessionFrame()
         frame.buttons[#frame.buttons+1] = chatTab
         ARC:CreateSessionChat(frame)
     end
+    for _,button in ipairs(frame.buttons) do
+        UI.Font(frame,button:GetFontString(),11)
+    end
     frame.historyOffset = 0
     frame:HookScript("OnHide", function()
+        edit:ClearFocus()
         ARC.pendingDeleteSession = nil
         if frame.chat then frame.chat:Hide() end
         if StaticPopup_Hide then StaticPopup_Hide("ARC_DELETE_SESSION_REPORT") end
@@ -2501,6 +2579,7 @@ local function SkinSessionFrame(frame)
     local E = ElvUI[1]
     if not frame.SetTemplate or not pcall(frame.SetTemplate, frame, "Transparent") then return end
     frame.arcSkinned = true
+    I.UI.SkinFonts(frame,E)
     local S
     if E.GetModule then
         local ok, skins = pcall(E.GetModule, E, "Skins")
@@ -2572,45 +2651,65 @@ function ARC:RefreshSessionReport(session, automatic, lootChanged)
         RenderExport(frame, selected)
     end
     frame.wasActive = selected and not selected.endedAt
+    local values,empty
     if selected then
         local ended = selected.endedAt or WallTime()
-        local _, uniqueKills, bossSeconds = SessionStats(selected)
-        local status = L(selected.endedAt and "FINISHED" or "ACTIVE")
-        frame.summary:SetText(L("Session %d / %d  |  %s  |  Difficulty %s  |  %s\n%s - %s  |  Duration %s\nBosses %d  |  Pulls %d  |  Ready checks %d  |  Boss %s  |  Trash %s",
-            position, total, selected.instance or L("Unknown"), selected.difficulty or "?", status,
-            DisplayTime(selected.startedAt), selected.endedAt and DisplayTime(selected.endedAt) or L("now"),
-            FormatDuration(ended - (selected.startedAt or ended)), uniqueKills, #(selected.pulls or {}),
-            ReadyCheckCount(selected), FormatDuration(bossSeconds), FormatDuration(TrashCombatSeconds(selected))))
-        if tab == "players" then RenderPlayers(frame, selected)
-        elseif tab == "bosses" then RenderBosses(frame, selected)
-        elseif tab == "loot" and (changed or not automatic or frame.lootDirty) then
-            if changed or not automatic then self:ResolveSessionLoot(selected) end
-            RenderLoot(frame, selected)
-            frame.lootDirty = nil
+        local _,uniqueKills,bossSeconds = SessionStats(selected)
+        local difficulty = selected.difficulty
+        local mode = difficulty and difficulty~=0 and ARC.RAID_DIFFICULTIES[difficulty]
+        frame.summary:SetText(L("Session %d / %d",position,total).."  ·  "..(selected.instance or L("Unknown"))..
+            (mode and ("  ·  "..L(mode)) or difficulty and difficulty~=0 and ("  ·  "..tostring(difficulty)) or ""))
+        frame.dates:SetText(DisplayTime(selected.startedAt).."  -  "..(selected.endedAt and DisplayTime(selected.endedAt) or L("now")))
+        frame.sessionState:SetText(L(selected.endedAt and "FINISHED" or "ACTIVE"))
+        I.UI.Color(frame.sessionState,selected.endedAt and "muted" or "good")
+        values = {FormatDuration(ended-(selected.startedAt or ended)),uniqueKills,#selected.pulls,
+            ReadyCheckCount(selected),FormatDuration(bossSeconds),FormatDuration(TrashCombatSeconds(selected))}
+        if tab=="players" then
+            RenderPlayers(frame,selected)
+            if not next(selected.members) then empty="No players in this report." end
+        elseif tab=="bosses" then
+            RenderBosses(frame,selected)
+            if #selected.pulls==0 then empty="No encounter events recorded." end
+        elseif tab=="loot" then
+            if changed or not automatic or frame.lootDirty then
+                if changed or not automatic then self:ResolveSessionLoot(selected) end
+                RenderLoot(frame,selected)
+                frame.lootDirty = nil
+            end
+            if not next(selected.members) then empty="No players in this report." end
         end
     else
         frame.summary:SetText(L("No raid session recorded yet."))
-        if frame.playersHeader then frame.playersHeader:Hide() end
-        if frame.bossesHeader then frame.bossesHeader:Hide() end
-        if frame.lootHeader then frame.lootHeader:Hide() end
-        for _, row in ipairs(frame.playerRows or {}) do row:Hide() end
-        for _, row in ipairs(frame.bossRows or {}) do row:Hide() end
-        for _, row in ipairs(frame.lootRows or {}) do row:Hide() end
+        frame.dates:SetText("")
+        frame.sessionState:SetText("")
+        empty="Join a raid instance or start a session in a group."
     end
-    I.SetFrameShown(frame.playersScroll, tab == "players")
-    I.SetFrameShown(frame.bossesScroll, tab == "bosses")
-    I.SetFrameShown(frame.lootScroll, tab == "loot")
-    I.SetFrameShown(frame.scroll, tab == "export")
-    I.SetFrameShown(frame.select, tab == "export")
+    for i,metric in ipairs(frame.metrics) do
+        metric.label:SetText(L(METRICS[i]))
+        metric.value:SetText(values and tostring(values[i]) or "-")
+    end
+    frame.empty:SetText(empty and L(empty) or "")
+    I.SetFrameShown(frame.empty,empty)
+    for _,kind in ipairs({"players","bosses","loot"}) do
+        local visible = selected and tab==kind
+        I.SetFrameShown(frame[kind.."Scroll"],visible)
+        local header = frame[kind.."Header"]
+        if header then I.SetFrameShown(header,visible) end
+    end
+    I.SetFrameShown(frame.scroll, selected and tab=="export")
+    I.SetFrameShown(frame.select, selected and tab=="export")
     if frame.chat then
-        I.SetFrameShown(frame.chat, tab == "chat")
-        if tab == "chat" then frame.chat:Refresh(selected, automatic and not changed) end
+        I.SetFrameShown(frame.chat,selected and tab=="chat")
+        if tab=="chat" then frame.chat:Refresh(selected,automatic and not changed) end
     end
-    I.SetFrameShown(frame.delete, selected and selected ~= self.activeSession)
-    for key, button in pairs(frame.tabs or {}) do
-        if key == tab then button:Disable() else button:Enable() end
+    I.SetFrameShown(frame.delete,selected and selected~=self.activeSession)
+    frame.hint:SetText(not empty and TAB_HINTS[tab] and L(TAB_HINTS[tab]) or "")
+    for key,button in pairs(frame.tabs) do
+        I.SetFrameShown(button.indicator,key==tab)
+        if key==tab or not selected then button:Disable() else button:Enable() end
     end
-    frame.toggle:SetText(L(self:IsSessionActive() and "End Session" or "Start Session"))
+    local live = self.activeSession
+    frame.toggle:SetText(L(not live and "Start Session" or live==selected and "End Session" or "View active session"))
     local offset = frame.historyOffset or 0
     if offset > 0 then frame.next:Enable() else frame.next:Disable() end
     if self:GetReportSession(offset + 1) then frame.previous:Enable() else frame.previous:Disable() end
@@ -2619,6 +2718,7 @@ end
 function ARC:ShowSessionReport()
     if not self.sessionFrame then self.sessionFrame = BuildSessionFrame() end
     SkinSessionFrame(self.sessionFrame)
+    I.UI.Fit(self.sessionFrame,REPORT_WIDTH,REPORT_HEIGHT)
     self.sessionFrame:Show()
     self:RefreshSessionReport(self:GetReportSession(self.sessionFrame.historyOffset))
 end

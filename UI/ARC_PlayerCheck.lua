@@ -20,6 +20,7 @@ end
 -- This window owns a snapshot, never an ARC.roster entry. A recycled unit
 -- token (for example 'target') must not silently change the displayed player.
 local WIDTH, HEIGHT, CONTENT_WIDTH = 640, 620, 590
+local UI = I.UI
 local COLORS = {
     normal = { 0.9, 0.9, 0.9 }, good = { 0.3, 1, 0.45 },
     warn = { 1, 0.78, 0.2 }, bad = { 1, 0.35, 0.3 },
@@ -56,14 +57,7 @@ local function ElvSkin(frame)
         local bar = _G[frame.scroll:GetName() .. "ScrollBar"]
         if bar then pcall(S.HandleScrollBar, S, bar) end
     end
-    for _, font in ipairs(frame.fonts or {}) do
-        if font.FontTemplate then pcall(font.FontTemplate, font, E.media.normFont, 12) end
-    end
-    for _, row in ipairs(frame.lines or {}) do
-        for _, font in ipairs({ row.label, row.value }) do
-            if font.FontTemplate then pcall(font.FontTemplate, font, E.media.normFont, 12) end
-        end
-    end
+    UI.SkinFonts(frame,E)
 end
 
 local function ElvSkinButton(button)
@@ -131,33 +125,40 @@ local function AddLine(frame, label, text, tone, item)
         row = CreateFrame("Frame", nil, frame.content)
         row:SetWidth(CONTENT_WIDTH)
         row.label = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        row.label:SetPoint("TOPLEFT", 0, -4)
-        row.label:SetWidth(124)
+        row.label:SetPoint("TOPLEFT", 9, -6)
+        row.label:SetWidth(118)
+        row.label:SetWordWrap(true)
         row.label:SetJustifyH("LEFT")
         row.value = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         row.value:SetPoint("TOPLEFT", 132, -4)
         row.value:SetWidth(CONTENT_WIDTH - 140)
         row.value:SetJustifyH("LEFT")
-        row.bg = row:CreateTexture(nil, "BACKGROUND")
+        row.value:SetWordWrap(true)
+        row.bg = UI.Band(row,1,1,1,1)
         row.bg:SetAllPoints()
-        row.bg:SetTexture(1, 1, 1, index % 2 == 0 and 0.04 or 0)
+        row.edge = row:CreateTexture(nil,"ARTWORK")
+        row.edge:SetPoint("TOPLEFT",0,-1)
+        row.edge:SetPoint("BOTTOMLEFT",0,1)
+        row.edge:SetWidth(2)
+        row.edge:SetTexture(1,1,1,1)
+        UI.Font(frame,row.label,11)
+        UI.Font(frame,row.value,12)
         frame.lines[index] = row
-        local E = frame.arcSkinned and ElvUI and ElvUI[1]
-        if E then
-            for _, font in ipairs({ row.label, row.value }) do
-                if font.FontTemplate then pcall(font.FontTemplate, font, E.media.normFont, 12) end
-            end
-        end
     end
-    row.bg:SetTexture(1, 1, 1, index % 2 == 0 and 0.04 or 0)
-    row.label:SetTextColor(1, 0.82, 0)
+    row.bg:SetVertexColor(1,1,1,index%2==0 and 0.045 or 0.015)
+    row.edge:Hide()
+    UI.Color(row.label,"muted")
     row.label:SetText(L(label))
     local hasIcon = SetItemIcon(row, item)
     row.value:ClearAllPoints()
-    row.value:SetPoint("TOPLEFT", hasIcon and 168 or 132, -4)
+    row.value:SetPoint("TOPLEFT", hasIcon and 168 or 132, -6)
     row.value:SetWidth(CONTENT_WIDTH - (hasIcon and 176 or 140))
     row.value:SetText(D(text or "Unknown"))
-    row.value:SetTextColor(unpack(COLORS[tone or "normal"]))
+    if tone == "bad" or tone == "warn" then
+        row.edge:SetVertexColor(unpack(COLORS[tone]))
+        row.edge:Show()
+    end
+    UI.Color(row.value, tone)
     local height = math.max(row.label:GetStringHeight(), row.value:GetStringHeight(), hasIcon and 28 or 16) + 12
     row:ClearAllPoints()
     row:SetPoint("TOPLEFT", 0, -frame.lineOffset)
@@ -170,8 +171,10 @@ local function AddSection(frame, title, summary, tone)
     if frame.lineCount > 0 then frame.lineOffset = frame.lineOffset + 8 end
     AddLine(frame, title, summary or "", tone)
     local row = frame.lines[frame.lineCount]
-    row.bg:SetTexture(0.12, 0.27, 0.32, 0.75)
-    row.label:SetTextColor(0.4, 1, 0.8)
+    row.bg:SetVertexColor(0.18,0.27,0.32,0.65)
+    row.edge:SetVertexColor(unpack(COLORS[tone or "normal"]))
+    row.edge:Show()
+    UI.Color(row.label,"good")
 end
 
 local function RenderDetail(frame)
@@ -182,10 +185,18 @@ local function RenderDetail(frame)
     local gear = entry.gear
     local complete = gear and gear.scanned
     local name = (entry.fullName or L("Loading name...")) .. (entry.online == false and L(" (off)") or entry.dead and L(" (dead)") or "")
-    AddSection(frame, L("PLAYER"))
-    AddLine(frame, "Name", name)
-    AddLine(frame, "Class / level", (entry.className or L("Unknown")) .. " / " .. (entry.level or "?"))
-    AddLine(frame, "Spec / role", (entry.specName or L("Unavailable")) .. " / " .. L(ROLE_NAMES[entry.specRole or entry.role] or "Unknown"))
+    frame.playerName:SetText(name)
+    frame.playerName:SetTextColor(I.ClassColor(entry.class))
+    local role = entry.specRole or entry.role
+    UI.RoleIcon(frame.role,role)
+    frame.spec:SetTexture(entry.specIcon or "Interface\\Icons\\INV_Misc_QuestionMark")
+    frame.profile:SetText(table.concat({entry.className or L("Unknown"), tostring(entry.level or "?"),
+        entry.specName or L("Unavailable"), L(ROLE_NAMES[role] or "Unknown")}, "  ·  "))
+    local threshold = gear and gear.minItemLevel or (ARC_DB and ARC_DB.minItemLevel) or 450
+    local level = complete and gear.averageItemLevel
+    frame.level:SetText(L("Equipped iLvl") .. "  " .. (level and ("~" .. level) or "?"))
+    frame.minimum:SetText(L("Minimum per item: %d",threshold))
+    UI.Color(frame.status, frame.busy and "warn" or (frame.capturedAt and "muted" or "bad"))
     if entry.guild then AddLine(frame, "Guild", entry.guild) end
     if entry.professionsKnown and type(entry.professions) == "table" then
         local names = {}
@@ -194,10 +205,6 @@ local function RenderDetail(frame)
         table.sort(names)
         AddLine(frame, "Professions", #names > 0 and table.concat(names, ", ") or L("None reported"))
     end
-    local threshold = gear and gear.minItemLevel or (ARC_DB and ARC_DB.minItemLevel) or 450
-    AddLine(frame, "Equipped iLvl", (complete and ("~" .. tostring(gear.averageItemLevel)) or L("Loading")) ..
-        L("   |   Minimum per item: %d", threshold))
-
     local problemSlots = 0
     if gear then
         for _, item in ipairs(gear.slots or {}) do
@@ -218,6 +225,11 @@ local function RenderDetail(frame)
     else
         summary, tone = "No gear issues found under ARC PvE rules", "good"
     end
+    frame.gearIcon:SetTexture("Interface\\RaidFrame\\ReadyCheck-" ..
+        (tone=="good" and "Ready" or tone=="bad" and "NotReady" or "Waiting"))
+    UI.Color(frame.gearStatus,tone)
+    frame.gearStatus:SetText(tone=="bad" and L("Gear issues: %d",gear.issueCount)
+        or L(tone=="good" and "Gear OK" or "Gear unverified"))
     AddSection(frame, L("GEAR CHECK"), L(summary), tone)
 
     if problemSlots > 0 then
@@ -267,6 +279,12 @@ local function RenderDetail(frame)
         frame.lines[index]:Hide()
     end
     frame.content:SetHeight(math.max(frame.lineOffset, 1))
+    local height = math.min(HEIGHT,math.max(258,frame.lineOffset + 173))
+    if frame.busy then height = HEIGHT end
+    frame:SetHeight(height)
+    UI.Fit(frame,WIDTH,height)
+    local limit = math.max(0,frame.lineOffset-(height-167))
+    if frame.scroll:GetVerticalScroll()>limit then frame.scroll:SetVerticalScroll(limit) end
 end
 local function BuildDetailFrame()
     local f = CreateFrame("Frame", "ARCPlayerCheckFrame", UIParent)
@@ -283,19 +301,46 @@ local function BuildDetailFrame()
     f:RegisterForDrag("LeftButton")
     f:SetScript("OnDragStart", function(self) self:StartMoving() end)
     f:SetScript("OnDragStop", function(self) self:StopMovingOrSizing() end)
-    f:SetBackdrop({ bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background", edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border", tile = true, tileSize = 16, edgeSize = 16, insets = { left = 4, right = 4, top = 4, bottom = 4 } })
-    f:SetBackdropColor(0, 0, 0, 0.9)
-    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    title:SetPoint("TOPLEFT", 14, -12)
+    local title = UI.Title(f)
+    title:SetWidth(294)
     title:SetText(L("ARC - PvE gear check"))
-    f.status = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    f.status:SetPoint("TOPLEFT", 14, -38)
-    f.status:SetWidth(WIDTH - 28)
-    f.status:SetJustifyH("LEFT")
-    f.status:SetTextColor(1, 0.78, 0.2)
+    f.gearStatus = UI.Label(f,f,12,"RIGHT")
+    f.gearStatus:SetPoint("TOPRIGHT",-66,-13)
+    f.gearStatus:SetWidth(254)
+    f.gearIcon = f:CreateTexture(nil,"OVERLAY")
+    f.gearIcon:SetPoint("TOPRIGHT",-42,-10)
+    f.gearIcon:SetSize(20,20)
+
+    UI.Strip(f,46,58)
+    f.spec = f:CreateTexture(nil,"OVERLAY")
+    f.spec:SetPoint("TOPLEFT",22,-55)
+    f.spec:SetSize(40,40)
+    f.spec:SetTexCoord(0.08,0.92,0.08,0.92)
+    f.playerName = UI.Label(f,f,14)
+    f.playerName:SetPoint("TOPLEFT",73,-56)
+    f.playerName:SetWidth(338)
+    f.role = f:CreateTexture(nil,"OVERLAY")
+    f.role:SetPoint("TOPLEFT",72,-77)
+    f.role:SetSize(18,18)
+    f.profile = UI.Label(f,f,11)
+    f.profile:SetPoint("TOPLEFT",94,-80)
+    f.profile:SetWidth(320)
+    f.level = UI.Label(f,f,13,"RIGHT")
+    f.level:SetPoint("TOPRIGHT",-22,-56)
+    f.level:SetWidth(194)
+    UI.Color(f.level,"good")
+    f.minimum = UI.Label(f,f,11,"RIGHT")
+    f.minimum:SetPoint("TOPRIGHT",-22,-80)
+    f.minimum:SetWidth(194)
+    UI.Color(f.minimum,"muted")
+
+    f.status = UI.Label(f,f,11)
+    f.status:SetPoint("BOTTOMLEFT",16,6)
+    f.status:SetSize(478,44)
+    f.status:SetWordWrap(true)
     f.scroll = CreateFrame("ScrollFrame", "ARCPlayerCheckScrollFrame", f, "UIPanelScrollFrameTemplate")
-    f.scroll:SetPoint("TOPLEFT", 14, -82)
-    f.scroll:SetPoint("BOTTOMRIGHT", -34, 48)
+    f.scroll:SetPoint("TOPLEFT", 14, -111)
+    f.scroll:SetPoint("BOTTOMRIGHT", -34, 56)
     f.content = CreateFrame("Frame", nil, f.scroll)
     f.content:SetSize(CONTENT_WIDTH, 1)
     f.scroll:SetScrollChild(f.content)
@@ -305,7 +350,7 @@ local function BuildDetailFrame()
     f.closeButton:SetScript("OnClick", function() f:Hide() end)
     f.refresh = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
     f.refresh:SetSize(120, 22)
-    f.refresh:SetPoint("BOTTOMLEFT", 14, 14)
+    f.refresh:SetPoint("BOTTOMRIGHT",-16,15)
     f.refresh:SetText(L("Refresh"))
     f.refresh:SetScript("OnClick", function()
         local unit = ResolveUnit(f.entry)
@@ -321,7 +366,8 @@ local function BuildDetailFrame()
         f.refresh:SetText(L("Refresh"))
         if f:IsShown() then RenderDetail(f) end
     end) end
-    f.fonts, f.buttons = { title, f.status, f.refresh:GetFontString() }, { f.refresh }
+    f.buttons = { f.refresh }
+    UI.Font(f,f.refresh:GetFontString(),11)
     f:SetScript("OnHide", function(self)
         for _, row in ipairs(self.lines) do HideItemTooltip(row.itemIcon) end
         self.session, self.busy = nil, false

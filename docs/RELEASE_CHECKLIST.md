@@ -1,5 +1,19 @@
 # ARC — Advanced Raid Check release checklist
 
+## Local test builds
+
+Use the same `-rc.N` suffix in the TOC, Core, README and first changelog
+heading. Build locally with
+`python -B scripts/package_release.py --tag v1.11.0-rc.1 --output build/verify-1.11.0-rc.1`.
+The tag argument only checks the version. Neither this command nor a push
+to `main` creates a tag or publishes a release. The upload script refuses
+to attach a candidate ZIP to a stable release.
+
+## Stable release
+
+After live verification, remove the candidate suffix and test-build notices
+from the versioned files, then repeat validation with the final version.
+
 1. Keep `ARC.toc`, `ARC.VERSION`, README and the first changelog section aligned
    at the version you intend to release (for example, **1.5.1** after 1.5.0).
    Review all changes and do not move an already-published version's tag.

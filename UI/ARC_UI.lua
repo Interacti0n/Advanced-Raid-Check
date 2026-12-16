@@ -657,7 +657,11 @@ local function CreateRow(parent, index)
             GameTooltip:AddLine(L("ARC installed%s", e.arcVersion and L(" - version %s", e.arcVersion) or ""), 0.2, 1, 0.7)
             local versionState = ARC:CompareVersions(e.arcVersion, ARC.VERSION)
             if versionState == -1 then
-                GameTooltip:AddLine(L("Outdated ARC: update to %s", ARC.VERSION), 1, 0.3, 0.2)
+                if ARC.IS_TEST_BUILD then
+                    GameTooltip:AddLine(L("Test build %s",ARC.VERSION),1,0.79,0.36)
+                else
+                    GameTooltip:AddLine(L("Outdated ARC: update to %s", ARC.VERSION), 1, 0.3, 0.2)
+                end
             elseif versionState == 1 then
                 GameTooltip:AddLine(L("Newer than this ARC client"), 0.3, 0.8, 1)
             elseif versionState == nil then
@@ -788,10 +792,10 @@ function ARC:SetWindowOpacity(value)
     return true
 end
 
-local function ApplyDefaultSkin(f)
+local function ApplyDefaultSkin(f, opacity)
     if not f.SetBackdrop then return end
     f:SetBackdrop(BACKDROP_INFO)
-    f:SetBackdropColor(0, 0, 0, ARC:GetWindowOpacity())
+    f:SetBackdropColor(0, 0, 0, opacity or ARC:GetWindowOpacity())
     f:SetBackdropBorderColor(0.23,0.29,0.32,1)
 end
 
@@ -801,6 +805,120 @@ local function ApplyElvUIFont(fontString, E, size)
     if not fontString or not fontString.FontTemplate then return end
     local font = E.media and E.media.normFont
     pcall(fontString.FontTemplate, fontString, font, size)
+end
+
+-- The report modules above this file in the MoP TOC build their windows
+-- lazily, after all modules have loaded. Keep the shared widgets here so
+-- a cached TOC can still display them after a reload.
+local UI = { Band=Band, RoleIcon=SetRoleIcon }
+I.UI = UI
+local TONES = {
+    good={0.38,0.90,0.80}, warn={1,0.79,0.36}, bad={1,0.52,0.47},
+    muted={0.67,0.76,0.80}, normal={0.91,0.94,0.96},
+}
+function UI.Color(label, tone)
+    label:SetTextColor(unpack(TONES[tone] or TONES.normal))
+end
+
+-- Keep the same thresholds and colors on both sides of a shared report.
+function UI.IdleTone(percent)
+    if not percent or percent < 0 then return "muted" end
+    return percent <= 5 and "good" or percent <= 30 and "warn" or "bad"
+end
+
+function UI.Font(frame, label, size)
+    if not label then return end
+    frame.arcFonts = frame.arcFonts or {}
+    frame.arcFonts[label] = size or 11
+    if frame.arcFontEngine then ApplyElvUIFont(label,frame.arcFontEngine,size or 11) end
+    return label
+end
+
+function UI.SkinFonts(frame, engine)
+    if not engine or not engine.media or not engine.media.normFont then return end
+    frame.arcFontEngine = engine
+    for label,size in pairs(frame.arcFonts or {}) do ApplyElvUIFont(label,engine,size) end
+end
+
+function UI.Label(frame, parent, size, align)
+    return UI.Font(frame,Label(parent, size and size >= 13 and "GameFontNormal" or nil,align),size)
+end
+
+function UI.Fit(frame, width, height)
+    local w,h = GetScreenWidth and GetScreenWidth(), GetScreenHeight and GetScreenHeight()
+    local scale = math.min(1, w and w/(width+20) or 1, h and h/(height+20) or 1)
+    if scale ~= frame.arcScale then frame:SetScale(scale); frame.arcScale = scale end
+end
+
+function UI.Title(frame, embedded)
+    if not embedded then ApplyDefaultSkin(frame,0.94) end
+    local bar = Band(frame,0.07,0.10,0.13,0.86)
+    bar:SetPoint("TOPLEFT",1,-1)
+    bar:SetPoint("TOPRIGHT",-1,-1)
+    bar:SetHeight(40)
+    local title = UI.Label(frame,frame,13)
+    title:SetPoint("TOPLEFT",14,-13)
+    UI.Color(title,"good")
+    frame.title = title
+    return title
+end
+
+function UI.Strip(parent, y, height, inset)
+    local bg = Band(parent,0.18,0.27,0.32,0.48)
+    bg:SetPoint("TOPLEFT",inset or 12,-y)
+    bg:SetPoint("TOPRIGHT",-(inset or 12),-y)
+    bg:SetHeight(height)
+    return bg
+end
+
+-- A small child frame keeps the active indicator above native button art
+-- even when an ElvUI button handler strips its original textures.
+function UI.Indicator(button, tone)
+    local layer = CreateFrame("Frame",nil,button)
+    layer:SetPoint("BOTTOMLEFT",4,0)
+    layer:SetPoint("BOTTOMRIGHT",-4,0)
+    layer:SetHeight(2)
+    local line = layer:CreateTexture(nil,"OVERLAY")
+    line:SetAllPoints()
+    line:SetTexture(1,1,1,1)
+    line:SetVertexColor(unpack(TONES[tone or "good"]))
+    return line
+end
+
+function UI.SortHeader(button, label, selected, descending)
+    button.label:SetText(label .. (selected and (descending and " v" or " ^") or ""))
+    UI.Color(button.label, selected and "good" or "muted")
+    if not button.indicator then
+        button.indicator = UI.Indicator(button)
+        button:SetHighlightTexture("Interface\\Buttons\\UI-Listbox-Highlight2")
+    end
+    Show(button.indicator,selected)
+end
+
+function UI.HoverRow(row)
+    local highlight = row:CreateTexture(nil,"ARTWORK")
+    highlight:SetAllPoints()
+    highlight:SetTexture(0.30,0.86,0.81,0.10)
+    highlight:Hide()
+    row:EnableMouse(true)
+    row:SetScript("OnEnter",function() highlight:Show() end)
+    row:SetScript("OnLeave",function() highlight:Hide() end)
+    row:HookScript("OnHide",function() highlight:Hide() end)
+    row.highlight = highlight
+end
+
+function UI.HideTooltip(owner)
+    if GameTooltip:IsOwned(owner) then GameTooltip:Hide() end
+end
+
+function UI.Progress(parent, width)
+    local track = Band(parent,0.35,0.44,0.49,0.46)
+    track:SetSize(width,4)
+    local fill = parent:CreateTexture(nil,"ARTWORK")
+    fill:SetPoint("LEFT",track,"LEFT")
+    fill:SetHeight(4)
+    fill:SetTexture(0.32,0.89,0.76,1)
+    return track,fill
 end
 
 function ARC:SkinRowElvUI(row, E)
@@ -1254,11 +1372,7 @@ local function BuildMainFrame()
         button:SetPoint("TOPLEFT",x,-9)
         button:SetSize(width,25)
         button.label = label
-        button.selected = button:CreateTexture(nil,"OVERLAY")
-        button.selected:SetPoint("BOTTOMLEFT",4,0)
-        button.selected:SetPoint("BOTTOMRIGHT",-4,0)
-        button.selected:SetHeight(2)
-        button.selected:SetTexture(0.32,0.94,0.81,1)
+        button.selected = UI.Indicator(button)
         button:SetScript("OnClick",function() ARC:SetRosterView(key) end)
         f.views[key] = button
     end

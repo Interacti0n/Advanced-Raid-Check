@@ -93,8 +93,10 @@ It checks:
   and remaining revival grace across repeated reloads and runbacks;
 - unknown-spec meta safety, wrong main-stat flasks, independent banner colors,
   wrapped banner spacing and data freshness hints;
-- opacity, isolated 10-player preview, paused preview inspection, grouped
-  scrolling ElvUI options, atomic timer validation and schema-three migration.
+- opacity, isolated 10-player preview, paused preview inspection, tabbed
+  ElvUI options, raid setup feedback, atomic timer validation and schema-three migration.
+- compact report sizing, fixed table headers, active-session navigation,
+  transfer progress, full-row tooltips and trash inactivity color thresholds.
 - exact short-pack cutoffs, delayed peer actions, pet flags and unrelated casts,
   stable report selection, deletion safety, invalid saves and export snapshots.
 - batched aura events, hidden-window inspection, stale gear invalidation, setup

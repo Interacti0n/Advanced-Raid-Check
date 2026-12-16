@@ -15,6 +15,12 @@ Report** removes the selected completed report after confirmation. The active
 session cannot be deleted. Ending a raid keeps the report you are reading
 selected. Changing reports cancels any pending deletion and clears expanded rows.
 
+The summary keeps duration, boss kills, pulls, ready checks, boss time and
+trash time together. Column headings stay visible when scrolling. Click a
+sortable heading to return to the top with the new order. While recording,
+**View active session** returns from history. Only the live report shows
+**End Session**.
+
 Players and Bosses update each second while viewing a live session. Loot
 updates in batches. Click an expanded boss or loot recipient again to collapse
 it. Export takes a snapshot when opened or refreshed, so incoming loot cannot
@@ -91,10 +97,11 @@ attempts. `Deaths` is a count and `DeadTime` includes ghost time. `B/T/O`
 marks the optional boss, trash and other breakdown. ARC skips redundant
 all-zero parentheses. A dash means no data.
 
-On ARC 1.11.0 or newer the first message becomes **one clickable link** in
+On ARC 1.11.0-rc.1 or newer the first message becomes **one clickable link** in
 supported chat windows. Click it to open the read-only player table. Click a
 column heading to sort. Use the arrows for more than six statistics. Names
-stay visible across pages. Incoming rows update the open table, with a player
+stay visible across pages. Hover a row for that player's stats across all
+pages. Incoming rows update the open table, with a progress bar, player
 count and **Incomplete report** until all parts arrive. The table uses the
 recipient's ARC language. The sender's instance, names and selected values
 are visible to everyone in the chosen chat, including players without ARC.

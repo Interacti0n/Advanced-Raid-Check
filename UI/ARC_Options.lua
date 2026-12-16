@@ -151,6 +151,7 @@ local function SkinOptionsPanelElvUI(panel)
         local bar = _G[panel.scroll:GetName() .. "ScrollBar"]
         if bar then pcall(skins.HandleScrollBar, skins, bar) end
     end
+    I.UI.SkinFonts(panel,E)
     panel.elvuiSkinned = true
 end
 
@@ -162,28 +163,59 @@ end
 function ARC:CreateOptionsPanel()
     local panel = CreateFrame("Frame", "ARCOptionsPanel", UIParent)
     panel.name = "ARC"
+    local UI = I.UI
+    local title = UI.Title(panel,true)
+    title:SetWidth(286)
+    title:SetText("ARC  ·  " .. ARC.NAME)
+    local version = UI.Label(panel,panel,11,"RIGHT")
+    version:SetPoint("TOPRIGHT",-14,-13)
+    version:SetWidth(210)
+    panel.version = version
+    UI.Color(version,ARC.IS_TEST_BUILD and "warn" or "muted")
+
     local scroll = CreateFrame("ScrollFrame", "ARCOptionsScroll", panel, "UIPanelScrollFrameTemplate")
-    scroll:SetPoint("TOPLEFT", 0, 0)
-    scroll:SetPoint("BOTTOMRIGHT", -30, 0)
-    local content = CreateFrame("Frame", "ARCOptionsContent", scroll)
-    content:SetSize(520, 920)
+    scroll:SetPoint("TOPLEFT",0,-78)
+    scroll:SetPoint("BOTTOMRIGHT",-30,48)
+    local content = CreateFrame("Frame","ARCOptionsContent",scroll)
+    content:SetSize(520,1)
     scroll:SetScrollChild(content)
-    panel.scroll = scroll
+    panel.scroll,panel.pages,panel.tabs = scroll,{},{}
+    local function Page(key,label,x,width,height)
+        local page = CreateFrame("Frame",nil,content)
+        page:SetPoint("TOPLEFT",0,0)
+        page:SetSize(520,height)
+        page.pageHeight = height
+        panel.pages[key] = page
+        local tab = CreateFrame("Button",nil,panel,"UIPanelButtonTemplate")
+        tab:SetPoint("TOPLEFT",x,-46)
+        tab:SetSize(width,25)
+        tab.indicator = UI.Indicator(tab)
+        tab.localeKey = label
+        tab:SetScript("OnClick",function() panel:SelectPage(key) end)
+        panel.tabs[key] = tab
+        return page
+    end
+    function panel:SelectPage(key)
+        local page = panel.pages[key]
+        if not page or panel.page == key then return end
+        for _,input in ipairs(panel.skinEditBoxes or {}) do input:ClearFocus() end
+        panel.page = key
+        for id,button in pairs(panel.tabs) do
+            SetFrameShown(panel.pages[id],id==key)
+            SetFrameShown(button.indicator,id==key)
+        end
+        content:SetHeight(page.pageHeight)
+        scroll:SetVerticalScroll(0)
+    end
+    local window = Page("window","Window",14,224,370)
+    local raid = Page("raid","Raid & sessions",245,258,375)
+    local languageLabel = UI.Label(panel,window,11)
+    languageLabel:SetPoint("TOPLEFT",18,-42)
+    local languageButton = CreateFrame("Button","ARCOptionsLanguage",window,"UIPanelButtonTemplate")
+    languageButton:SetSize(275,24)
+    languageButton:SetPoint("TOPLEFT",214,-35)
+    local languageMenu = CreateFrame("Frame","ARCOptionsLanguageMenu",window,"UIDropDownMenuTemplate")
 
-    local title = content:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
-    title:SetPoint("TOPLEFT", 16, -16)
-    title:SetText("ARC - " .. ARC.NAME)
-
-    local subtitle = content:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-    subtitle:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8)
-    subtitle:SetWidth(500)
-    subtitle:SetJustifyH("LEFT")
-    local languageLabel = content:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
-    languageLabel:SetPoint("TOPLEFT", subtitle, "BOTTOMLEFT", 0, -18)
-    local languageButton = CreateFrame("Button", "ARCOptionsLanguage", content, "UIPanelButtonTemplate")
-    languageButton:SetSize(220, 24)
-    languageButton:SetPoint("TOPLEFT", languageLabel, "BOTTOMLEFT", -2, -6)
-    local languageMenu = CreateFrame("Frame", "ARCOptionsLanguageMenu", content, "UIDropDownMenuTemplate")
     local function LanguageName(code)
         for _, choice in ipairs(ARC.LOCALE_CHOICES or {}) do
             if choice.code == code then return L(choice.name) end
@@ -207,24 +239,24 @@ function ARC:CreateOptionsPanel()
         EasyMenu(menu, languageMenu, self, 0, 0, "MENU")
     end)
 
-    local manualCB = CreateFrame("CheckButton", "ARCOptionsManual", content, "InterfaceOptionsCheckButtonTemplate")
-    manualCB:SetPoint("TOPLEFT", languageButton, "BOTTOMLEFT", 0, -12)
+    local manualCB = CreateFrame("CheckButton", "ARCOptionsManual", window, "InterfaceOptionsCheckButtonTemplate")
+    manualCB:SetPoint("TOPLEFT",14,-68)
     manualCB:SetScript("OnClick", function(self) ARC:SetManualMode(self:GetChecked()) end)
 
-    local autohideCB = CreateFrame("CheckButton", "ARCOptionsAutoHide", content, "InterfaceOptionsCheckButtonTemplate")
-    autohideCB:SetPoint("TOPLEFT", manualCB, "BOTTOMLEFT", 0, -4)
+    local autohideCB = CreateFrame("CheckButton", "ARCOptionsAutoHide", window, "InterfaceOptionsCheckButtonTemplate")
+    autohideCB:SetPoint("TOPLEFT",14,-97)
     autohideCB:SetScript("OnClick", function(self)
         ARC_DB.autoHide = self:GetChecked() and true or false
     end)
 
-    local lockCB = CreateFrame("CheckButton", "ARCOptionsLock", content, "InterfaceOptionsCheckButtonTemplate")
-    lockCB:SetPoint("TOPLEFT", autohideCB, "BOTTOMLEFT", 0, -4)
+    local lockCB = CreateFrame("CheckButton", "ARCOptionsLock", window, "InterfaceOptionsCheckButtonTemplate")
+    lockCB:SetPoint("TOPLEFT",14,-173)
     lockCB:SetScript("OnClick", function(self)
         ARC_DB.locked = self:GetChecked() and true or false
     end)
 
-    local minimapCB = CreateFrame("CheckButton", "ARCOptionsMinimap", content, "InterfaceOptionsCheckButtonTemplate")
-    minimapCB:SetPoint("TOPLEFT", lockCB, "BOTTOMLEFT", 0, -4)
+    local minimapCB = CreateFrame("CheckButton", "ARCOptionsMinimap", window, "InterfaceOptionsCheckButtonTemplate")
+    minimapCB:SetPoint("TOPLEFT",14,-202)
     minimapCB:SetScript("OnClick", function(self)
         ARC_DB.minimap.hide = not self:GetChecked()
         if ARC.minimapButton then
@@ -232,24 +264,25 @@ function ARC:CreateOptionsPanel()
         end
     end)
 
-    local autoSessionCB = CreateFrame("CheckButton", "ARCOptionsAutoSessions", content, "InterfaceOptionsCheckButtonTemplate")
-    autoSessionCB:SetPoint("TOPLEFT", minimapCB, "BOTTOMLEFT", 0, -4)
+    local autoSessionCB = CreateFrame("CheckButton", "ARCOptionsAutoSessions", raid, "InterfaceOptionsCheckButtonTemplate")
+    autoSessionCB:SetPoint("TOPLEFT",14,-184)
     autoSessionCB:SetScript("OnClick", function(self)
         ARC_DB.autoSessions = self:GetChecked() and true or false
         if not ARC_DB.autoSessions and ARC.activeSession and ARC.activeSession.automatic and ARC.EndRaidSession then
             ARC:EndRaidSession("settings")
         end
         if ARC.UpdateAutoSession then ARC:UpdateAutoSession() end
+        panel.refreshLimits()
     end)
 
-    local scaleSlider = CreateFrame("Slider", "ARCOptionsScale", content, "OptionsSliderTemplate")
-    scaleSlider:SetPoint("TOPLEFT", autoSessionCB, "BOTTOMLEFT", 6, -28)
-    scaleSlider:SetWidth(200)
+    local scaleSlider = CreateFrame("Slider", "ARCOptionsScale", window, "OptionsSliderTemplate")
+    scaleSlider:SetPoint("TOPLEFT",23,-259)
+    scaleSlider:SetWidth(172)
     scaleSlider:SetMinMaxValues(0.6, 1.5)
     scaleSlider:SetValueStep(0.05)
     SetSliderLabels(scaleSlider, "0.6", "1.5", L("Window Scale"))
 
-    local scaleValueText = content:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    local scaleValueText = window:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     scaleValueText:SetPoint("LEFT", scaleSlider, "RIGHT", 12, 0)
 
     scaleSlider:SetScript("OnValueChanged", function(self, value)
@@ -260,15 +293,15 @@ function ARC:CreateOptionsPanel()
         scaleValueText:SetText(string.format("%.2f", value))
     end)
 
-    local opacitySlider = CreateFrame("Slider", "ARCOptionsOpacity", content, "OptionsSliderTemplate")
+    local opacitySlider = CreateFrame("Slider", "ARCOptionsOpacity", window, "OptionsSliderTemplate")
     opacitySlider:SetPoint("LEFT", scaleSlider, "RIGHT", 82, 0)
-    opacitySlider:SetWidth(180)
+    opacitySlider:SetWidth(174)
     opacitySlider:SetMinMaxValues(20, 100)
     opacitySlider:SetValueStep(5)
     if opacitySlider.SetObeyStepOnDrag then opacitySlider:SetObeyStepOnDrag(true) end
     SetSliderLabels(opacitySlider, "20%", "100%", L("Window Opacity"))
 
-    local opacityValueText = content:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    local opacityValueText = window:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     opacityValueText:SetPoint("LEFT", opacitySlider, "RIGHT", 10, 0)
     opacitySlider:SetScript("OnValueChanged", function(_, value)
         local percent = math.max(20, math.min(100, Round(tonumber(value) or 70)))
@@ -276,19 +309,23 @@ function ARC:CreateOptionsPanel()
         opacityValueText:SetText(percent .. "%")
     end)
 
-    local ilvlLabel = content:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    ilvlLabel:SetPoint("TOPLEFT", scaleSlider, "BOTTOMLEFT", 0, -30)
-    local ilvlInput = CreateFrame("EditBox", "ARCOptionsMinIlvl", content, "InputBoxTemplate")
+    local ilvlLabel = UI.Label(panel,raid,11)
+    ilvlLabel:SetPoint("TOPLEFT",18,-44)
+    ilvlLabel:SetWidth(186)
+    local ilvlInput = CreateFrame("EditBox", "ARCOptionsMinIlvl", raid, "InputBoxTemplate")
     ilvlInput:SetSize(80, 22)
-    ilvlInput:SetPoint("TOPLEFT", ilvlLabel, "BOTTOMLEFT", 4, -8)
+    ilvlInput:SetPoint("TOPLEFT",216,-38)
     ilvlInput:SetAutoFocus(false)
     ilvlInput:SetNumeric(true)
     ilvlInput:SetMaxLetters(3)
-    local ilvlApply = CreateFrame("Button", "ARCOptionsMinIlvlApply", content, "UIPanelButtonTemplate")
-    ilvlApply:SetSize(70, 22)
+    local ilvlApply = CreateFrame("Button", "ARCOptionsMinIlvlApply", raid, "UIPanelButtonTemplate")
+    ilvlApply:SetSize(106,24)
     ilvlApply:SetPoint("LEFT", ilvlInput, "RIGHT", 12, 0)
-    local ilvlMessage = content:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    ilvlMessage:SetPoint("TOPLEFT", ilvlInput, "BOTTOMLEFT", -4, -8)
+    local ilvlMessage = UI.Label(panel,raid,11)
+    ilvlMessage:SetPoint("TOPLEFT",18,-71)
+    ilvlMessage:SetWidth(480)
+    ilvlMessage:SetWordWrap(true)
+    panel.ilvlMessage = ilvlMessage
     local function ApplyItemLevel()
         local ok, reason = ARC:SetMinimumItemLevel(ilvlInput:GetText())
         if ok then
@@ -309,9 +346,9 @@ function ARC:CreateOptionsPanel()
         ilvlMessage:SetTextColor(0.9, 0.9, 0.9)
     end)
 
-    local resetBtn = CreateFrame("Button", nil, content, "UIPanelButtonTemplate")
-    resetBtn:SetSize(160, 22)
-    resetBtn:SetPoint("TOPLEFT", ilvlMessage, "BOTTOMLEFT", -6, -16)
+    local resetBtn = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
+    resetBtn:SetSize(232,24)
+    resetBtn:SetPoint("TOPLEFT",16,-303)
     resetBtn:SetScript("OnClick", function()
         ARC_DB.point = { "CENTER", "UIParent", "CENTER", 0, 150 }
         if ARC.frame then
@@ -320,21 +357,23 @@ function ARC:CreateOptionsPanel()
         end
     end)
 
-    local raidBtn = CreateFrame("Button", nil, content, "UIPanelButtonTemplate")
-    raidBtn:SetSize(160, 22)
-    raidBtn:SetPoint("LEFT", resetBtn, "RIGHT", 12, 0)
+    local raidBtn = CreateFrame("Button", nil, raid, "UIPanelButtonTemplate")
+    raidBtn:SetSize(232,24)
+    raidBtn:SetPoint("TOPLEFT",16,-100)
     raidBtn:SetScript("OnClick", function() ARC:OpenRaidOptions() end)
 
-    local sessionBtn = CreateFrame("Button", nil, content, "UIPanelButtonTemplate")
-    sessionBtn:SetSize(130, 22)
-    sessionBtn:SetPoint("LEFT", raidBtn, "RIGHT", 12, 0)
+    local sessionBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+    sessionBtn:SetSize(202,25)
+    sessionBtn:SetPoint("BOTTOMLEFT",301,11)
     sessionBtn:SetScript("OnClick", function()
-        if ARC.ShowSessionReport then ARC:ShowSessionReport() end
+        if not ARC.ShowSessionReport then return end
+        if InterfaceOptionsFrame and InterfaceOptionsFrame.Hide then InterfaceOptionsFrame:Hide() end
+        ARC:ShowSessionReport()
     end)
 
-    local demoBtn = CreateFrame("Button", "ARCOptionsDemoRoster", content, "UIPanelButtonTemplate")
-    demoBtn:SetSize(180, 22)
-    demoBtn:SetPoint("TOPLEFT", resetBtn, "BOTTOMLEFT", 0, -12)
+    local demoBtn = CreateFrame("Button", "ARCOptionsDemoRoster", panel, "UIPanelButtonTemplate")
+    demoBtn:SetSize(278,25)
+    demoBtn:SetPoint("BOTTOMLEFT",14,11)
     demoBtn:SetScript("OnClick", function()
         if ARC.demoRoster then
             ARC:ClearDemoRoster()
@@ -346,49 +385,43 @@ function ARC:CreateOptionsPanel()
         if InterfaceOptionsFrame and InterfaceOptionsFrame.Hide then InterfaceOptionsFrame:Hide() end
     end)
 
-    local hint = content:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    hint:SetPoint("TOPLEFT", demoBtn, "BOTTOMLEFT", 6, -16)
-    hint:SetWidth(480)
-    hint:SetJustifyH("LEFT")
-    -- The outer frame remains the registered category; controls are created
-    -- directly on the scroll child, including FontStrings on older clients.
-    local function Place(widget, x, y)
-        widget:ClearAllPoints()
-        widget:SetPoint("TOPLEFT", content, "TOPLEFT", x, -y)
+    local hint = UI.Label(panel,window,11)
+    hint:SetPoint("TOPLEFT",18,-340)
+    hint:SetWidth(482)
+    hint:SetWordWrap(true)
+    UI.Color(hint,"muted")
+    local function Place(widget,x,y)
+        widget:SetPoint("TOPLEFT",raid,"TOPLEFT",x,-y)
     end
     local sections = {}
-    local function Section(key, y)
-        local label = content:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-        Place(label, 16, y)
-        sections[#sections + 1] = {label=label, key=key}
+    local function Section(parent,key,y)
+        UI.Strip(parent,y,26)
+        local label = UI.Label(panel,parent,12)
+        label:SetPoint("TOPLEFT",19,-y-6)
+        UI.Color(label,"good")
+        sections[#sections+1] = {label=label,key=key}
     end
-    Section("General", 70)
-    Place(languageLabel, 16, 94); Place(languageButton, 16, 112)
-    Place(manualCB, 16, 145); Place(autohideCB, 16, 175)
-    Section("Appearance", 216)
-    Place(lockCB, 16, 240); Place(minimapCB, 16, 268)
-    Place(scaleSlider, 22, 329)
-    Section("Raid checks", 376)
-    Place(ilvlLabel, 16, 405); Place(ilvlInput, 20, 430)
-    Place(ilvlMessage, 16, 462)
-    Section("Session tracking", 504)
-    Place(autoSessionCB, 16, 532)
+    Section(window,"General",0)
+    Section(window,"Appearance",139)
+    Section(raid,"Raid checks",0)
+    Section(raid,"Session tracking",150)
+
     local trashInputs = {}
     for index, key in ipairs({ "joinGrace", "activeGap", "reviveGrace" }) do
         local x = 16 + (index - 1) * 164
-        local label = content:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
-        Place(label, x, 574); label:SetWidth(154); label:SetJustifyH("LEFT"); label:SetWordWrap(true)
-        local input = CreateFrame("EditBox", "ARCOptionsTrash" .. key, content, "InputBoxTemplate")
-        input:SetSize(70, 22); Place(input, x + 4, 612)
+        local label = UI.Label(panel,raid,11)
+        Place(label, x, 225); label:SetWidth(154); label:SetJustifyH("LEFT"); label:SetWordWrap(true)
+        local input = CreateFrame("EditBox", "ARCOptionsTrash" .. key, raid, "InputBoxTemplate")
+        input:SetSize(70, 22); Place(input, x + 4, 264)
         input:SetAutoFocus(false); input:SetNumeric(true); input:SetMaxLetters(3)
         trashInputs[key] = input
         sections[#sections + 1] = {label=label, key=({joinGrace="Join grace (seconds)", activeGap="Activity gap (seconds)", reviveGrace="Revival grace (seconds)"})[key]}
     end
-    local trashApply = CreateFrame("Button", "ARCOptionsTrashApply", content, "UIPanelButtonTemplate")
-    trashApply:SetSize(75, 22); Place(trashApply, 430, 612)
-    local trashMessage = content:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    local trashApply = CreateFrame("Button", "ARCOptionsTrashApply", raid, "UIPanelButtonTemplate")
+    trashApply:SetSize(82,24); Place(trashApply,426,263)
+    local trashMessage = UI.Label(panel,raid,11)
     panel.trashMessage = trashMessage
-    Place(trashMessage, 16, 646); trashMessage:SetWidth(490); trashMessage:SetJustifyH("LEFT"); trashMessage:SetWordWrap(true)
+    Place(trashMessage,16,301); trashMessage:SetWidth(490); trashMessage:SetJustifyH("LEFT"); trashMessage:SetWordWrap(true)
     local function TrashLimitsMessage(saved)
         local active = ARC.activeSession and ARC.activeSession.trashSettings
         if active then
@@ -421,15 +454,23 @@ function ARC:CreateOptionsPanel()
         trashMessage:SetTextColor(0.3, 1, 0.3)
     end
     trashApply:SetScript("OnClick", ApplyTrashSettings)
-    for _, input in pairs(trashInputs) do
-        input:SetScript("OnEnterPressed", ApplyTrashSettings)
-        input:SetScript("OnEscapePressed", ResetTrashInputs)
+    panel.refreshLimits = function()
+        trashMessage:SetText(TrashLimitsMessage(false))
+        UI.Color(trashMessage,"muted")
     end
-    Place(resetBtn, 16, 696); Place(demoBtn, 16, 734); Place(hint, 16, 774)
+    for _, input in pairs(trashInputs) do
+        input:SetScript("OnEnterPressed",ApplyTrashSettings)
+        input:SetScript("OnEscapePressed",function()
+            ResetTrashInputs()
+            panel.refreshLimits()
+        end)
+    end
+
     local function RefreshText()
         for _, section in ipairs(sections) do section.label:SetText(L(section.key)) end
         trashApply:SetText(L("Apply"))
-        subtitle:SetText(L("Version %s  -  see /arc help for slash commands", ARC.VERSION))
+        version:SetText(ARC.IS_TEST_BUILD and L("Test build %s",ARC.VERSION) or ARC.VERSION)
+        for _,tab in pairs(panel.tabs) do tab:SetText(L(tab.localeKey)) end
         languageLabel:SetText(L("Language"))
         local preference = ARC.GetLanguage and ARC:GetLanguage() or "auto"
         languageButton:SetText(LanguageName(preference))
@@ -446,19 +487,19 @@ function ARC:CreateOptionsPanel()
         raidBtn:SetText(L("Raid Setup Checks"))
         sessionBtn:SetText(L("Session Report"))
         demoBtn:SetText(L(ARC.demoRoster and "Exit Demo Roster" or "Load Random 10-player Demo"))
-        hint:SetText(L("Tip: right-click a player row for Whisper / Inspect / ARC Check / Remind. Session Report tracks attendance, pulls, deaths and estimated trash inactivity. Talents = empty talents; Self = class/tank/pet checks; HS = Healthstone uses; ? = unverified."))
+        hint:SetText(L("Use the demo to preview a 10-player raid. Demo data is never saved."))
     end
 
     panel.refresh = function()
         ResetTrashInputs()
-        trashMessage:SetText(TrashLimitsMessage(false))
-        trashMessage:SetTextColor(0.9, 0.9, 0.9)
+        panel.refreshLimits()
         manualCB:SetChecked(ARC_DB.manualMode)
         autohideCB:SetChecked(ARC_DB.autoHide)
         lockCB:SetChecked(ARC_DB.locked)
         minimapCB:SetChecked(not ARC_DB.minimap.hide)
         autoSessionCB:SetChecked(ARC_DB.autoSessions)
         scaleSlider:SetValue(ARC_DB.scale or 1.0)
+        scaleValueText:SetText(string.format("%.2f",ARC_DB.scale or 1))
         local opacityPercent = math.floor((ARC_DB.windowOpacity or 0.7) * 100 + 0.5)
         opacitySlider:SetValue(opacityPercent)
         opacityValueText:SetText(opacityPercent .. "%")
@@ -474,10 +515,11 @@ function ARC:CreateOptionsPanel()
     end
 
     ARC.optionsPanel = panel
-    panel.skinButtons = { languageButton, ilvlApply, resetBtn, raidBtn, sessionBtn, demoBtn, trashApply }
+    panel.skinButtons = { panel.tabs.window, panel.tabs.raid, languageButton, ilvlApply, resetBtn, raidBtn, sessionBtn, demoBtn, trashApply }
     panel.skinCheckBoxes = { manualCB, autohideCB, lockCB, minimapCB, autoSessionCB }
     panel.skinEditBoxes = { ilvlInput, trashInputs.joinGrace, trashInputs.activeGap, trashInputs.reviveGrace }
     panel.skinSliders = { scaleSlider, opacitySlider }
+    panel:SelectPage("window")
     self:TrySkinOptionsElvUI()
     if ARC.RegisterLocaleRefresh then ARC:RegisterLocaleRefresh(panel, panel.refresh) end
     panel.refresh()
@@ -488,22 +530,23 @@ function ARC:CreateRaidOptions()
     if self.raidOptionsPanel then return self.raidOptionsPanel end
     local panel = CreateFrame("Frame", "ARCRaidOptionsPanel", UIParent)
     panel.name, panel.parent = L("Raid setup"), "ARC"
-    local title = panel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
-    title:SetPoint("TOPLEFT", 16, -16)
-    local explanation = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-    explanation:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -12)
-    explanation:SetWidth(480)
-    explanation:SetJustifyH("LEFT")
+    local UI = I.UI
+    local title = UI.Title(panel,true)
+    local explanation = UI.Label(panel,panel,11)
+    explanation:SetPoint("TOPLEFT",16,-55)
+    explanation:SetWidth(488)
+    explanation:SetWordWrap(true)
     local enabled = CreateFrame("CheckButton", "ARCRaidSetupEnabled", panel, "InterfaceOptionsCheckButtonTemplate")
     enabled:SetPoint("TOPLEFT", explanation, "BOTTOMLEFT", -2, -16)
     enabled:SetScript("OnClick", function(self)
         ARC_DB.raidSetup.enabled = self:GetChecked() and true or false
+        panel.refresh()
         ARC:Render()
     end)
     local dropdown = CreateFrame("Frame", "ARCRaidSetupDropdown", panel, "UIDropDownMenuTemplate")
     local function Choice(name, field, labels, values, previous)
         local button = CreateFrame("Button", name, panel, "UIPanelButtonTemplate")
-        button:SetSize(310, 26)
+        button:SetSize(400, 26)
         button:SetPoint("TOPLEFT", previous, "BOTTOMLEFT", 2, -16)
         button:SetScript("OnClick", function(self)
             local menu = {}
@@ -522,10 +565,36 @@ function ARC:CreateRaidOptions()
     end
     panel.mode = Choice("ARCRaidSetupMode", "difficulty", ARC.RAID_DIFFICULTIES, { 0,3,4,5,6,7,14 }, enabled)
     panel.loot = Choice("ARCRaidSetupLoot", "loot", ARC.LOOT_METHODS, { "any","master","group","needbeforegreed","freeforall","roundrobin" }, panel.mode)
-    local note = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-    note:SetPoint("TOPLEFT", panel.loot, "BOTTOMLEFT", 0, -18)
+    local status = UI.Label(panel,panel,12)
+    status:SetPoint("TOPLEFT",panel.loot,"BOTTOMLEFT",8,-28)
+    status:SetWidth(462)
+    status:SetWordWrap(true)
+    local bg = UI.Band(panel,0.18,0.27,0.32,0.54)
+    bg:SetPoint("TOPLEFT",status,"TOPLEFT",-10,10)
+    bg:SetPoint("BOTTOMRIGHT",status,"BOTTOMRIGHT",10,-10)
+    panel.setupStatus = status
+    local function ShowSetupStatus()
+        local text,tone,short = ARC:GetRaidSetupStatus()
+        if not ARC_DB.raidSetup.enabled then text=L("Setup checks disabled")
+        elseif not IsInRaid() then text=L("Waiting for a raid")
+        elseif tone=="neutral" then text=L("PvE checks unavailable")
+        elseif ARC_DB.raidSetup.difficulty==0 and ARC_DB.raidSetup.loot=="any" then
+            text=L("Choose a raid mode or a loot method.")
+        end
+        status:SetText(short or text)
+        UI.Color(status,tone=="neutral" and "muted" or tone)
+    end
+    panel:SetScript("OnShow",ShowSetupStatus)
+    for _,event in ipairs({"PLAYER_ENTERING_WORLD","GROUP_ROSTER_UPDATE","ZONE_CHANGED_NEW_AREA",
+        "PARTY_LOOT_METHOD_CHANGED","PLAYER_DIFFICULTY_CHANGED"}) do panel:RegisterEvent(event) end
+    panel:SetScript("OnEvent",function(self)
+        if self:IsShown() and (not self.IsVisible or self:IsVisible()) then ShowSetupStatus() end
+    end)
+    local note = UI.Label(panel,panel,11)
+    note:SetPoint("TOPLEFT",status,"BOTTOMLEFT",-8,-28)
     note:SetWidth(480)
-    note:SetJustifyH("LEFT")
+    note:SetWordWrap(true)
+    UI.Color(note,"muted")
     local function RefreshRaidText()
         panel.name = L("Raid setup")
         title:SetText(L("ARC - Expected Raid Setup"))
@@ -538,6 +607,7 @@ function ARC:CreateRaidOptions()
         panel.mode:SetText(L("Mode / size: %s", L(ARC.RAID_DIFFICULTIES[ARC_DB.raidSetup.difficulty])))
         panel.loot:SetText(L("Loot: %s", L(ARC.LOOT_METHODS[ARC_DB.raidSetup.loot])))
         RefreshRaidText()
+        ShowSetupStatus()
     end
     if InterfaceOptions_AddCategory then InterfaceOptions_AddCategory(panel) end
     panel.refresh()

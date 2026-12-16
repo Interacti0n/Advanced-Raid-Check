@@ -2,7 +2,7 @@
 ## Title: ARC |cff33ff99(Advanced Raid Check)|r
 ## Notes: Raid readiness: gear, consumables, talents, class buffs, tank stances, pets, Healthstones and raid setup; standalone player checks.
 ## Author: Interacti0n
-## Version: 1.11.0
+## Version: 1.11.0-rc.1
 ## SavedVariables: ARC_DB
 ## SavedVariablesPerCharacter: ARC_CharDB
 ## OptionalDeps: ElvUI

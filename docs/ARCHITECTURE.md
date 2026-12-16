@@ -14,7 +14,7 @@ other library.
 | `Locales/ARC_Locales_CZ.lua` | Czech translations |
 | `Core/ARC_Gear.lua` | Upgrade-aware item level, item parsing and configurable gear rules |
 | `Core/ARC_Inspect.lua` | Inspect queue, specialization and remote equipment fallback |
-| `UI/ARC_UI.lua` | Raid overview, Before pull, player details, verdict, tooltips and announcements |
+| `UI/ARC_UI.lua` | Raid overview, Before pull, player details, verdict, tooltips, announcements and shared `ARC.Internal.UI` styles for report windows and options |
 | `UI/ARC_PlayerCheck.lua` | Standalone report plus inspect/context-menu integration |
 | `Core/ARC_Session.lua` | Automatic session lifecycle, attendance, encounters, deaths and activity tables |
 | `Core/ARC_Report.lua` | Selected statistics, compact chat encoding, validation and local links |

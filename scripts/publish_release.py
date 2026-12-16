@@ -16,7 +16,7 @@ def gh(*args):
 
 def publish(tag, output=None):
     if not re.fullmatch("v" + VERSION, tag):
-        raise ValueError("Expected a numeric v<major>.<minor>.<patch> tag")
+        raise ValueError("Expected v<major>.<minor>.<patch> with an optional -rc.N suffix")
     repo = os.environ["GH_REPO"]
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         raise ValueError("Invalid repository name")
@@ -26,6 +26,8 @@ def publish(tag, output=None):
     release = json.loads(gh("api", f"repos/{repo}/releases/tags/{tag}"))
     if release.get("draft") or release.get("tag_name") != tag:
         raise ValueError("Only the matching, published release may be updated")
+    if "-rc." in tag and not release.get("prerelease"):
+        raise ValueError("Release candidate assets require a GitHub pre-release")
     # Preflight every collision before uploading anything. An identical rerun is safe.
     uploads = []
     for path in assets:

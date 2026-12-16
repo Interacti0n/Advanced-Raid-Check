@@ -155,9 +155,11 @@ until **Refresh** is clicked.
 
 ## Settings layout
 
-Options scrolls through **General**, **Appearance**, **Raid checks** and
-**Session tracking**. Language is per character; the other controls remain
-account-wide. ElvUI styling includes buttons, inputs, sliders and the scrollbar.
+Use **Window** for language, opening behavior and appearance. **Raid & sessions**
+groups the raid checks and tracking limits. The demo and **Session Report**
+buttons stay visible on both tabs. The raid setup panel shows whether the
+current raid matches the selected rules. Language is per character. ElvUI
+styling includes buttons, inputs, sliders and the scrollbar.
 
 The default trash inactivity settings are **Join grace** (5 seconds),
 **Activity gap** (7 seconds) and **Revival grace** (30 seconds). Enter whole seconds and
@@ -183,10 +185,11 @@ The Character Info window opened with **C** also has an **ARC Check** button in
 its upper-left header. It always opens the same local self-check and receives
 the ElvUI button skin when ElvUI is active.
 
-The report starts with identity, class/level, spec/role, guild, any confirmed
-professions and estimated upgraded item level. It then lists only confirmed
-problems and unverified results. Healthy equipment is intentionally omitted
-because the normal inspect window already shows it.
+The header keeps the player's name, class, level, spec, role, estimated
+upgraded item level and gear status visible as you scroll. Check the per-item
+minimum separately from the player's average. The report includes guild and
+confirmed professions, then lists problems and unverified results. Hover a
+problem item's icon to check its in-game tooltip. Use **Refresh** to check again.
 
 Raid-level belts require a filled Living Steel Belt Buckle socket. Normal and
 legendary meta gems must be top-tier PvE options matching the spec/role; tank
@@ -230,6 +233,9 @@ tracking can be disabled in Options and manual start/end commands remain.
 
 The summary shows **Session X / Y** while Previous/Next browses retained
 sessions. The selection stays on the report you are reading when a raid ends.
+Use **View active session** to return from history while recording. **End
+Session** is available only when viewing the live report. Column headers
+stay visible while scrolling. Click a sortable heading to change the order.
 **Delete Report** permanently removes the selected completed report after
 confirmation. ARC never allows deletion of the active session.
 
@@ -265,9 +271,10 @@ sessions for fourteen days and then removes them permanently.
    by players without ARC. Use **Refresh** for a fresh snapshot, **Send** to
    start and **Stop** to cancel remaining messages. Longer tables use
    numbered messages, keeping each player's statistics together.
-5. In a supported chat window, ARC 1.11.0 or newer displays one **View report**
-   link. Click to open a sortable table. **Incomplete report** means some
-   messages are still missing. Received reports stay separate from your history.
+5. In a supported chat window, ARC 1.11.0-rc.1 or newer displays one **View report**
+   link. Click to open a sortable table. Hover a player for all shared columns.
+   The progress bar and **Incomplete report** show when messages are missing.
+   Received reports stay separate from your history.
 
 See [Session reports](SESSION_REPORT.md) for exact timing and caveats.
 

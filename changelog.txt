@@ -1,10 +1,15 @@
-v1.11.0 CHANGES
+v1.11.0-rc.1 CHANGES
+  - Test build for raid and ElvUI verification.
   - Switch between Raid overview and Before pull in the main window.
     Jump to players with issues, click a row for details and follow inspect
     progress. ARC remembers the view per character.
+  - Keep gear details and report headings in view while scrolling.
+    Browse history and return to the active session without stopping it.
+    Find options on the Window and Raid & sessions tabs.
   - Share selected session stats in chat. ARC users can click one link to
     open a sortable table. Other players see compact text, numbered if needed.
-    Preview the messages and destination before sending or stop mid-report.
+    Preview the destination, follow transfer progress and hover a player
+    for all shared stats across pages.
   - Track time dead through ghost runbacks, split by boss, trash or other.
     Count declined, unanswered and offline ready checks per player.
   - Start scoring trash packs at 5 seconds by default. Shorter fights stay

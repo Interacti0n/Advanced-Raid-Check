@@ -7,7 +7,8 @@ from textwrap import dedent
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+NUMBER = r"(?:0|[1-9][0-9]*)"
+VERSION = rf"{NUMBER}\.{NUMBER}\.{NUMBER}(?:-rc\.[1-9][0-9]*)?"
 
 
 def read(root, name):
@@ -19,7 +20,7 @@ def manifest(root, tag=""):
     toc = read(root, "ARC.toc")
     match = re.search(r"^## Version:\s*(\S+)\s*$", toc, re.M)
     if not match or not re.fullmatch(VERSION, match[1]):
-        raise ValueError("ARC.toc must have a numeric major.minor.patch version")
+        raise ValueError("ARC.toc requires major.minor.patch with an optional -rc.N suffix")
     version = match[1]
     if tag and tag != "v" + version:
         raise ValueError(f"Release tag {tag!r} must equal v{version}; update sources before tagging")
@@ -51,7 +52,7 @@ def manifest(root, tag=""):
         raise ValueError("Core and TOC versions differ")
     if f"Current version: **{version}**" not in read(root, "README.md"):
         raise ValueError("README version differs from TOC")
-    sections = re.split(r"(?m)^v(\d+\.\d+\.\d+) CHANGES\s*\n", read(root, "changelog.txt"))
+    sections = re.split(rf"(?m)^v({VERSION}) CHANGES[ \t]*\n", read(root, "changelog.txt"))
     if len(sections) < 3 or sections[0].strip() or sections[1] != version or not sections[2].strip():
         raise ValueError("The first changelog section must describe the TOC version")
     # The install ZIP deliberately excludes README, docs, tests and build tooling.

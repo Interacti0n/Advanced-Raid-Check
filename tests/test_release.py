@@ -37,6 +37,41 @@ class ReleaseTests(unittest.TestCase):
     def build(self, tag="v2.3.4"):
         return package(self.root, self.output, tag)
 
+    def set_fixture_version(self, version):
+        for name in ("ARC.toc", "Core/ARC_Core.lua", "README.md", "changelog.txt"):
+            source = (self.root / name).read_text(encoding="utf-8")
+            self.write(name, source.replace("2.3.4", version))
+
+    def test_candidate_package_requires_exact_version_and_keeps_older_notes_out(self):
+        self.set_fixture_version("2.3.4-rc.1")
+        with self.assertRaises(ValueError):
+            self.build()
+        archive = self.build("v2.3.4-rc.1")
+        self.assertEqual(archive.name, "ARC-2.3.4-rc.1.zip")
+        notes = (self.output / "release-notes.md").read_text(encoding="utf-8")
+        self.assertIn("Current change", notes)
+        self.assertNotIn("Old change", notes)
+
+    def test_candidate_suffix_requires_a_positive_integer_without_leading_zeroes(self):
+        for suffix in ("-rc.0", "-rc.01", "-rc.1/other", "-rc.", "-rc.1-more"):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, "ARC.toc requires"):
+                self.write("ARC.toc", f"## Version: 2.3.4{suffix}\nCore\\ARC_Core.lua\nUI\\ARC_PlayerCheck.lua\nARC.lua\n")
+                manifest(self.root)
+
+    def test_candidate_assets_are_never_attached_to_a_stable_release(self):
+        self.set_fixture_version("2.3.4-rc.1")
+        tag = "v2.3.4-rc.1"
+        self.build(tag)
+        data = {"tag_name": tag, "prerelease": False, "assets": []}
+        with patch.dict(os.environ, {"GH_REPO": "owner/repo"}), patch("publish_release.gh") as api:
+            api.return_value = json.dumps(data)
+            with self.assertRaisesRegex(ValueError, "pre-release"):
+                publish(tag, self.output)
+            self.assertEqual(api.call_count, 1)
+            api.return_value = json.dumps(dict(data, prerelease=True, body="Notes"))
+            publish(tag, self.output)
+            self.assertEqual(sum(call.args[:2] == ("release", "upload") for call in api.call_args_list), 2)
+
     def test_install_zip_has_only_manifest_modules_toc_changelog_license(self):
         for name in ("docs/example.md", "tests/test.lua", ".git/config", "secret.lua", "old.zip"):
             self.write(name, "must not ship")

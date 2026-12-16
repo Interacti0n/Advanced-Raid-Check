@@ -78,7 +78,8 @@ local ADDON_NAME = ...
 local ARC = {}
 _G.ARC = ARC
 
-ARC.VERSION       = "1.11.0"
+ARC.VERSION       = "1.11.0-rc.1"
+ARC.IS_TEST_BUILD = ARC.VERSION:find("-rc.",1,true) ~= nil
 ARC.NAME          = "Advanced Raid Check"
 ARC.COMM_PREFIX   = "ARC1"                 -- <= 16 chars, addon message prefix
 ARC.TRASH_PREFIX  = "ARCT1"                -- old clients parse unknown ARC1 messages as readiness
@@ -691,16 +692,19 @@ end
 function ARC:CompareVersions(left, right)
     local function Parse(value)
         if type(value) ~= "string" then return nil end
-        local major, minor, patch = value:match("^(%d+)%.(%d+)%.(%d+)$")
+        local major, minor, patch, suffix = value:match("^(%d+)%.(%d+)%.(%d+)(.*)$")
         if not major then return nil end
-        return tonumber(major), tonumber(minor), tonumber(patch)
+        local rc = suffix=="" and math.huge or tonumber(suffix:match("^%-rc%.([1-9]%d*)$") or "")
+        if not rc then return nil end
+        return tonumber(major), tonumber(minor), tonumber(patch), rc
     end
-    local la, lb, lc = Parse(left)
-    local ra, rb, rc = Parse(right)
+    local la, lb, lc, ld = Parse(left)
+    local ra, rb, rc, rd = Parse(right)
     if not la or not ra then return nil end
     if la ~= ra then return la < ra and -1 or 1 end
     if lb ~= rb then return lb < rb and -1 or 1 end
     if lc ~= rc then return lc < rc and -1 or 1 end
+    if ld ~= rd then return ld < rd and -1 or 1 end
     return 0
 end
 

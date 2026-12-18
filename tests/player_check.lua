@@ -4914,6 +4914,224 @@ test("compact session window keeps headings visible and returns from history wit
     end)
 end)
 
+do
+local function raidFixture(map, difficulty, fn)
+    menuStart()
+    local originalClass = alice.class
+    alice.class, alice.dead, units.party1 = "HUNTER", false, alice
+    withGlobals({
+        IsInGroup=function() return true end, GetNumGroupMembers=function() return 2 end,
+        GetInstanceInfo=function() return "Test raid", "raid", difficulty, nil, nil, nil, nil, map end,
+        IsEncounterInProgress=function() return false end,
+        EJ_GetEncounterInfo=function(id) assert(id==679); return "The Stone Guard" end,
+    }, function()
+        assert(ARC:StartRaidSession())
+        local session=ARC.activeSession
+        fn(session, session.members["Alice-Realm"])
+        ARC:EndRaidSession()
+    end)
+    units.party1,alice.class,alice.dead=nil,originalClass,false
+    ARC_DB.sessions={}
+end
+local function link(id)
+    return "|cffa335ee|Hitem:"..id..":0:0:0:0:0:0:0:90:0:0|h[Reward "..id.."]|h|r"
+end
+
+test("materials and sigils cannot enter chat, trash, local or peer bonus loot",function()
+    raidFixture(1008,3,function(s)
+        ARC:SessionEncounterStart(1395,"Boss",3,10)
+        ARC:SessionEncounterEnd(1395,"Boss",3,10,1)
+        local boss=ARC.lastLootBoss
+        withGlobals({GetItemInfo=function() error("Item cache is unavailable") end},function()
+            for _,id in ipairs({74248,87208,87209}) do
+                assert(not ARC:RecordSessionLoot("Alice-Realm",link(id),1,nil,boss,"chat"))
+                assert(not ARC:RecordSessionLoot("Alice-Realm",link(id),1,nil,nil,"chat"))
+                ARC:HandleSessionLootComm("Alice-Realm","L1^I^1395^1^1^"..link(id))
+                ARC:SessionBonusRollStarted()
+                ARC:SessionBonusRollResult("item",link(id),1)
+            end
+        end)
+        assert(#s.loot==0 and s.lootSerial==0 and not ARC.pendingBonusRoll)
+        assert(ARC:RecordSessionLoot("Alice-Realm",link(1020),1,nil,boss,"chat"))
+        assert(ARC:RecordSessionLoot("Alice-Realm",nil,1,"none",boss,"comm"))
+        assert(#s.loot==2 and s.loot[2].bonusResult=="none")
+    end)
+end)
+
+test("older reports hide materials in totals, loot rows and export without deleting saved entries",function()
+    raidFixture(1008,3,function(s)
+        s.loot={
+            {player="Alice-Realm",itemID=74248,sourceType="boss",itemName="Shard"},
+            {player="Alice-Realm",itemLink=link(87208),sourceType="trash",quality=5,epicOnly=true},
+            {player="Alice-Realm",itemID=87209,sourceType="boss",bonusResult="item"},
+            {player="Alice-Realm",itemID=1020,sourceType="boss",itemName="Tier token"}
+        }
+        ARC:ResolveSessionLoot(s,true)
+        local export=ARC:GetSessionReportText(s)
+        assert(export:find("Boss items: 1 | bonus items: 0 | empty bonus rolls: 0 | trash epics: 0",1,true))
+        assert(export:find("Tier token",1,true) and not export:find("Shard",1,true) and not export:find("87208",1,true))
+        ARC:ShowSessionReport()
+        local f=ARC.sessionFrame
+        ARC:RefreshSessionReport(s)
+        f.tabs.loot.scripts.OnClick()
+        assert(f.lootRows[1].cells[2]:GetText()=="1" and f.lootRows[1].cells[5]:GetText()=="0")
+        f:Hide()
+        assert(#s.loot==4 and not s.loot[2].metadataResolvedLink)
+    end)
+end)
+
+local function guardian(id)
+    return string.format("0xF13%05X00000001",id)
+end
+local function hitGuard(id)
+    ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"SELF","Me",0,0,guardian(id),"Guardian",0,0,100)
+end
+local function die(guid)
+    ARC:SessionCombatLog(now,"UNIT_DIED",false,nil,nil,0,0,guid,"Unit",0,0)
+end
+
+test("Stone Guard fallback recognizes the real fight without encounter events on 10 and 25",function()
+    for _,diff in ipairs({3,4,5,6}) do
+        raidFixture(1008,diff,function(s,m)
+            hitGuard(60043)
+            local pull=assert(ARC.currentEncounter)
+            assert(pull.guardianFallback and pull.encounterID==1395 and #s.pulls==1 and not ARC.trashCombatStartedAt)
+            for i=1,3 do
+                now=now+5
+                ARC:CheckRestoredEncounter()
+                assert(ARC.currentEncounter==pull)
+                hitGuard(59915)
+            end
+            die(guardian(60043)); die(guardian(60043)); die(guardian(60047))
+            assert(not pull.endedAt and m.pulls==1)
+            die(guardian(59915))
+            if diff==4 or diff==6 then
+                assert(not pull.endedAt and pull.groupSize==25)
+                die(guardian(60051))
+            else assert(pull.groupSize==10) end
+            assert(pull.success and pull.duration==15 and not ARC.currentEncounter)
+            assert(ARC.lastLootBoss.encounterID==1395 and ARC.lastLootBoss.pullIndex==1)
+            hitGuard(59915)
+            ARC:SessionEncounterEnd(1395,"The Stone Guard",diff,pull.groupSize,1)
+            assert(#s.pulls==1 and m.pulls==1 and s.trashCombats==0)
+        end)
+    end
+end)
+
+test("Stone Guard late native start and matching end never duplicate or overwrite a pull",function()
+    raidFixture(1008,3,function(s,m)
+        ARC:SessionCombatLog(now,"SWING_DAMAGE",false,guardian(60051),"Guardian",0,0,"A","Alice",0,0,200)
+        now=now+7
+        ARC:SessionEncounterStart(1395,"Guardians",3,10)
+        local pull=ARC.currentEncounter
+        assert(not pull.guardianFallback and pull.name=="Guardians" and m.pulls==1)
+        ARC:SessionEncounterEnd(1395,"Guardians",3,10,0)
+        assert(pull.reset and not pull.success and pull.duration==7)
+        hitGuard(60047)
+        ARC:SessionEncounterEnd(1395,"Guardians",3,10,1)
+        assert(s.pulls[2].success and #s.pulls==2 and m.pulls==2)
+    end)
+end)
+
+test("Stone Guard fallback survives a short reload with partial guardian deaths and a false API",function()
+    raidFixture(1008,5,function(s)
+        withGlobals({IsInInstance=function() return true,"raid" end},function()
+            hitGuard(60043)
+            now=now+7; die(guardian(60043))
+            s.lastUpdatedAt=time()
+            now=now+3; ARC:InitSessionTracker()
+            assert(ARC.currentEncounter==s.pulls[1])
+            die(guardian(60043)); die(guardian(60047))
+            assert(ARC.currentEncounter)
+            die(guardian(59915))
+            assert(s.pulls[1].success and #s.pulls==1 and not ARC.currentEncounter)
+        end)
+    end)
+end)
+
+test("Stone Guard never guesses from loot, unrelated deaths, an evade, another map or silence",function()
+    raidFixture(1008,3,function(s)
+        ARC:RecordSessionLoot("Alice-Realm",link(87208),1,nil,nil,"chat")
+        die(guardian(60043)); die(guardian(60051)); die(guardian(60047))
+        ARC:SessionCombatLog(now,"SWING_MISSED",false,"A","Alice",0,0,guardian(60043),"Guardian",0,0,"EVADE")
+        ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"STRANGER","Guest",0,0,guardian(60043),"Guardian",0,0,200)
+        assert(#s.pulls==0 and not ARC.currentEncounter)
+        hitGuard(59915)
+        now=now+3; die(guardian(59915))
+        now=now+13; ARC:CheckRestoredEncounter()
+        assert(not ARC.currentEncounter and s.pulls[1].interrupted and not s.pulls[1].success and not ARC.lastLootBoss)
+        ARC:SessionEncounterStart(1390,"Other boss",3,10)
+        hitGuard(60043)
+        assert(ARC.currentEncounter.name=="Other boss" and #s.pulls==2)
+    end)
+    raidFixture(1009,3,function(s)
+        hitGuard(60043)
+        assert(not ARC.currentEncounter and #s.pulls==0 and ARC.trashCombatStartedAt)
+    end)
+end)
+
+test("confirmed Feign Death grants neither a death nor revival grace and real deaths still count",function()
+    raidFixture(1008,3,function(s,m)
+        local feign=true
+        withGlobals({UnitIsFeignDeath=function(unit) return unit=="party1" and feign end},function()
+            ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"SELF","Me",0,0,"TRASH","Trash",0,0,100)
+            alice.dead=true
+            ARC:UpdateSessionRoster()
+            die("A")
+            assert(m.deaths==0 and not m.deadSince and not ARC.trashPack["Alice-Realm"].excluded)
+            alice.dead,feign=false,false
+            ARC:UpdateSessionRoster()
+            assert(not ARC.sessionRevivedAt["Alice-Realm"] and not ARC.sessionReviveUntil["Alice-Realm"])
+            for i=1,3 do
+                now=now+3
+                ARC:SessionCombatLog(now,"SPELL_DAMAGE",false,"SELF","Me",0,0,"TRASH","Trash",0,0,100)
+            end
+            die("TRASH"); ARC:EndTrashCombat()
+            assert(m.trashMissed==1 and m.trashInactiveSeconds==9)
+            ARC:SessionEncounterStart(1395,"Boss",3,10)
+            feign=true; die("A")
+            assert(not ARC.currentEncounter.firstDeath and m.deaths==0)
+            feign=false; alice.dead=true; die("A")
+            assert(ARC.currentEncounter.firstDeath and m.bossDeaths==1 and m.deaths==1)
+            now=now+4; alice.dead=false; ARC:UpdateSessionRoster()
+            assert(m.bossDeadSeconds==4 and ARC.sessionRevivedAt["Alice-Realm"]==now)
+        end)
+    end)
+end)
+
+test("Feign Death aura works with a broken unit API and never suppresses a ghost or an unverified death",function()
+    raidFixture(1008,3,function(s,m)
+        local aura,ghost=true,false
+        withGlobals({UnitIsFeignDeath=function() error("unavailable") end,
+            UnitIsGhost=function() return ghost end,
+            UnitBuff=function(unit,index)
+                if unit=="party1" and index==1 and aura then return "Localized",nil,nil,0,nil,nil,nil,nil,nil,nil,5384 end
+            end},function()
+            die("A")
+            assert(m.deaths==0 and not m.deadSince)
+            ghost=true; alice.dead=true; die("A")
+            assert(m.deaths==1)
+            ghost=false; alice.dead=false; aura=false; ARC:UpdateSessionRoster()
+            die("A"); ARC:UpdateSessionRoster()
+            assert(m.deaths==2 and m.otherDeadSeconds==0)
+        end)
+    end)
+end)
+
+test("a previous hunter cast or a reused unit token cannot hide a real death",function()
+    raidFixture(1008,3,function(s,m)
+        ARC:SessionCombatLog(now,"SPELL_CAST_SUCCESS",false,"A","Alice",0,0,"A","Alice",0,0,5384)
+        assert(m.deaths==0)
+        withGlobals({UnitIsFeignDeath=function() return true end},function()
+            units.party1=bob
+            die("A")
+            units.party1=alice
+        end)
+        assert(m.deaths==1 and m.deadSince)
+    end)
+end)
+end
+
 test("every Slovak and Czech translation preserves format arguments", function()
     local function formats(text)
         local tokens={}

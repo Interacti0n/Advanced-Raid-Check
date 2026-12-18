@@ -1,5 +1,4 @@
-v1.11.0-rc.1 CHANGES
-  - Test build for raid and ElvUI verification.
+v1.11.0 CHANGES
   - Switch between Raid overview and Before pull in the main window.
     Jump to players with issues, click a row for details and follow inspect
     progress. ARC remembers the view per character.
@@ -21,6 +20,11 @@ v1.11.0-rc.1 CHANGES
   - Keep confirmed trash time and remaining revival grace through a reload.
     Exclude gaps between packs, recovery and time outside the raid. Ignore
     evades, unrelated self-casts and passive shield procs as actions.
+  - Recover Stone Guard pulls in normal and heroic Mogu'shan Vaults when
+    encounter events are missing. Count each guardian only once.
+  - Ignore confirmed hunter Feign Death for deaths and revival grace.
+  - Hide Sha Crystals and quest sigils from loot reports and totals.
+    Keep tier tokens and preserve previously saved awards.
   - Recognize Warlock Dark Intent for Stamina and hide outdated buff details.
     A confirmed raid setup mismatch now blocks READY TO PULL.
   - Recheck gear after item level, spec or profession changes. Use spec role

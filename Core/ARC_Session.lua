@@ -22,6 +22,10 @@ local MAX_PULLS = 200
 local MAX_LOOT_RECORDS = 500
 local LOOT_DUPLICATE_WINDOW = 1.5
 local SESSION_VERSION = 3
+local MSV_MAP, STONE_GUARD = 1008, 1395
+local GUARDIANS = { [59915]=true, [60043]=true, [60047]=true, [60051]=true }
+local GUARDIAN_COUNT = { [3]=3, [5]=3, [4]=4, [6]=4 }
+local GUARDIAN_TIMEOUT = 12
 
 local function WallTime()
     return time and time() or math.floor(GetTime())
@@ -253,12 +257,38 @@ local function ObserveStatus(member, state, online, dead, at)
     end
 end
 
+-- Some MoP servers send UNIT_DIED or a temporary dead flag during Feign
+-- Death. Require positive evidence on this exact hunter, never just a cast,
+-- a zero-second death or the class alone. UnitIsFeignDeath can miss self.
+local function ConfirmedFeignDeath(member, unit)
+    if not member or member.class ~= "HUNTER" or not unit or not member.guid or UnitGUID(unit) ~= member.guid then
+        return false
+    end
+    if type(UnitIsGhost) == "function" then
+        local ok, ghost = pcall(UnitIsGhost,unit)
+        if ok and (ghost == true or ghost == 1) then return false end
+    end
+    if type(UnitIsFeignDeath) == "function" then
+        local ok, feigning = pcall(UnitIsFeignDeath, unit)
+        if ok and (feigning == true or feigning == 1) then return true end
+    end
+    if type(UnitBuff) == "function" then
+        for i = 1, 40 do
+            local ok, name, _, _, _, _, _, _, _, _, _, spell = pcall(UnitBuff, unit, i)
+            if not ok or not name then break end
+            if spell == 5384 then return true end
+        end
+    end
+    return false
+end
+
 local function ObserveMember(unit, fullName, now)
     ARC.sessionMemberState = ARC.sessionMemberState or {}
     local states = ARC.sessionMemberState
     local state = states[fullName]
     local dead = UnitIsDeadOrGhost and UnitIsDeadOrGhost(unit) and true or false
     local online = I.IsOnline(unit)
+    if dead and online and ConfirmedFeignDeath(ARC.activeSession.members[fullName], unit) then dead = false end
     if not state then state = { eligibleSince = now }; states[fullName] = state end
     if state.online and not state.dead and (dead or not online) then
         SuspendTrashMember(fullName, state, now)
@@ -370,7 +400,8 @@ local function PrepareSession(session, active)
     end
     for _, pull in ipairs(session.pulls) do
         if type(pull) ~= "table" or (pull.name and type(pull.name) ~= "string") then return false end
-        NormalizeNumbers(pull, {"startedAt","endedAt","duration","encounterID"})
+        NormalizeNumbers(pull, {"startedAt","endedAt","duration","encounterID","lastGuardianAt"})
+        if type(pull.guardianDeaths) ~= "table" then pull.guardianDeaths = nil end
         if type(pull.startedUptime) ~= "number" then pull.startedUptime = nil end
         pull.deaths = pull.deaths or {}
         if type(pull.deaths) ~= "table" then return false end
@@ -472,7 +503,11 @@ function ARC:InitSessionTracker()
         for index, pull in ipairs(self.activeSession.pulls or {}) do
             if not pull.endedAt then
                 local recent = resumedAt - (self.activeSession.lastUpdatedAt or pull.startedAt or 0) <= 30
-                if not stale and index == #self.activeSession.pulls and inRaid and (running == true or (running == nil and recent)) then
+                local guardiansLive = pull.guardianFallback and pull.encounterID == STONE_GUARD
+                    and instanceID == MSV_MAP and pull.lastGuardianAt and resumedAt >= pull.lastGuardianAt
+                    and resumedAt - pull.lastGuardianAt < GUARDIAN_TIMEOUT
+                if not stale and index == #self.activeSession.pulls and inRaid
+                    and (running == true or (running == nil and recent) or guardiansLive) then
                     self.currentEncounter = pull
                     self.restoredEncounter = pull
                     pull.startedUptime = GetTime() - math.max(0, resumedAt - (pull.startedAt or resumedAt))
@@ -803,7 +838,15 @@ function ARC:SessionEncounterStart(encounterID, encounterName, difficultyID, gro
     local session = self.activeSession
     if not session then return end
     if self.currentEncounter then
-        if self.currentEncounter.encounterID == tonumber(encounterID) then return end
+        if self.currentEncounter.encounterID == tonumber(encounterID) then
+            -- A delayed native start confirms the same pull. Keep its time,
+            -- player participation and any deaths already observed.
+            if self.currentEncounter.guardianFallback then
+                self.currentEncounter.guardianFallback = nil
+                self.currentEncounter.name = encounterName or self.currentEncounter.name
+            end
+            return
+        end
         self:InterruptEncounter()
     end
     if self.trashCombatStartedAt then self:EndTrashCombat() end
@@ -871,7 +914,18 @@ end
 
 function ARC:CheckRestoredEncounter()
     -- ENCOUNTER_END can go missing both during a reload and in normal play.
-    if not self.currentEncounter then return end
+    local pull = self.currentEncounter
+    if not pull then return end
+    if pull.guardianFallback and pull.encounterID == STONE_GUARD and pull.lastGuardianAt then
+        -- Without encounter events the API may report false for the entire
+        -- fight. A silent fallback expires without manufacturing a kill/wipe.
+        local gap = WallTime() - pull.lastGuardianAt
+        if gap >= GUARDIAN_TIMEOUT and EncounterRunning() ~= true then
+            self.restoredEncounterEndedSince = math.max(pull.startedUptime or 0, GetTime() - gap)
+            self:InterruptEncounter()
+        end
+        return
+    end
     if EncounterRunning() ~= false then
         self.restoredEncounterEndedSince = nil
         return
@@ -1092,6 +1146,22 @@ local function ItemIDFromLink(link)
     return type(link) == "string" and tonumber(link:match("|Hitem:(%-?%d+)")) or nil
 end
 
+-- Disenchant materials and legendary quest sigils can be epic or better.
+-- Match IDs before cache lookup, without dropping non-equippable tier tokens.
+local IGNORED_LOOT = {
+    [74248] = true, -- Sha Crystal
+    [87208] = true, -- Sigil of Power
+    [87209] = true, -- Sigil of Wisdom
+}
+
+local function IgnoredLootEntry(entry)
+    return IGNORED_LOOT[tonumber(entry.itemID) or ItemIDFromLink(entry.itemLink)]
+end
+
+local function ReportableLoot(entry)
+    return not IgnoredLootEntry(entry) and (not entry.epicOnly or (entry.quality and entry.quality >= 4))
+end
+
 local function FormatToPattern(formatText)
     if type(formatText) ~= "string" or formatText == "" then return nil end
     local stringToken, numberToken = "\001", "\002"
@@ -1268,7 +1338,7 @@ function ARC:ResolveSessionLoot(session, final)
     for step = 1, total do
         local index = ((start - step) % total) + 1
         local entry = session.loot[index]
-        if type(entry) == "table" and entry.itemLink then
+        if type(entry) == "table" and entry.itemLink and not IgnoredLootEntry(entry) then
             local unresolved = entry.metadataResolvedLink ~= entry.itemLink or entry.metadataPending or entry.variantPending
             if unresolved and (final or not entry.metadataRetryAt or now >= entry.metadataRetryAt or entry.metadataRetryAt - now > 5) then
                 ResolveLootMetadata(entry)
@@ -1281,7 +1351,7 @@ function ARC:ResolveSessionLoot(session, final)
     end
     for index = #session.loot, 1, -1 do
         local entry = session.loot[index]
-        if type(entry) ~= "table" or (entry.epicOnly and
+        if type(entry) ~= "table" or (not IgnoredLootEntry(entry) and entry.epicOnly and
             ((entry.quality and entry.quality < 4) or (final and not entry.quality))) then
             table.remove(session.loot, index)
         end
@@ -1293,7 +1363,8 @@ function ARC:RecordSessionLoot(playerKey, itemLink, quantity, bonus, context, or
     if not session or not session.members or not session.members[playerKey] then return nil end
     session.loot = type(session.loot) == "table" and session.loot or {}
     if #session.loot >= MAX_LOOT_RECORDS then return nil end
-    if itemLink and (not ExtractItemLink(itemLink) or not ItemIDFromLink(itemLink)) then return nil end
+    local itemID = ItemIDFromLink(itemLink)
+    if itemLink and (not ExtractItemLink(itemLink) or not itemID or IGNORED_LOOT[itemID]) then return nil end
     quantity = math.max(1, math.min(99, tonumber(quantity) or 1))
     local now, sourceType = WallTime(), context and "boss" or (bonus and "unknown" or "trash")
     local epicOnly = (not bonus) and (sourceType == "trash" or (context and context.afterTrash))
@@ -1306,7 +1377,7 @@ function ARC:RecordSessionLoot(playerKey, itemLink, quantity, bonus, context, or
             if prior and prior.player == playerKey and prior.pullIndex == context.pullIndex and prior.bonusResult then
                 if itemLink and not prior.itemLink then
                     prior.itemLink, prior.itemID, prior.quantity, prior.bonusResult =
-                        itemLink, ItemIDFromLink(itemLink), quantity, "item"
+                        itemLink, itemID, quantity, "item"
                     ResolveLootMetadata(prior)
                     self:RefreshSessionReport(nil, true, true)
                 end
@@ -1334,7 +1405,7 @@ function ARC:RecordSessionLoot(playerKey, itemLink, quantity, bonus, context, or
     session.lootSerial = (tonumber(session.lootSerial) or 0) + 1
     local entry = {
         id=session.lootSerial, at=now, player=playerKey, itemLink=itemLink,
-        itemID=ItemIDFromLink(itemLink), quantity=quantity, bonusResult=bonus,
+        itemID=itemID, quantity=quantity, bonusResult=bonus,
         sourceType=sourceType, origin=origin,
         epicOnly=epicOnly and true or nil,
         bossName=context and context.name or nil, encounterID=context and context.encounterID or nil,
@@ -1484,6 +1555,59 @@ local function HasTrackedEnemy(enemies)
     return false
 end
 
+-- MoP creature GUIDs encode the NPC ID in hex at positions 6 through 10.
+-- Limit the workaround to the four guardians on the actual MSV map.
+local function GuardianID(guid)
+    if type(guid) ~= "string" or #guid ~= 18 or not guid:match("^0[xX][fF]13%x+$") then return end
+    local id = tonumber(guid:sub(6,10),16)
+    if GUARDIANS[id] then return id end
+end
+
+local function TrackGuardians(self, session, event, sourceGUID, sourceFlags, destGUID, destFlags)
+    local pull = self.currentEncounter
+    local required = GUARDIAN_COUNT[session.difficulty]
+    if not required then return end
+    if event == "UNIT_DIED" then
+        local id = pull and GuardianID(destGUID)
+        if not id then return end
+        pull.guardianDeaths = pull.guardianDeaths or {}
+        if pull.guardianDeaths[id] then return true end
+        pull.guardianDeaths[id] = true
+        pull.lastGuardianAt = WallTime()
+        local count = 0
+        for npc in pairs(GUARDIANS) do
+            if pull.guardianDeaths[npc] then count = count + 1 end
+        end
+        if count >= required then
+            self:SessionEncounterEnd(STONE_GUARD, pull.name, pull.difficulty, pull.groupSize, 1)
+        end
+        return true
+    end
+    if not TRASH_EVIDENCE_EVENTS[event] then return end
+    local group, pets = self.sessionByGUID or {}, self.trashPetOwners or {}
+    local enemy, flags
+    if group[sourceGUID] or pets[sourceGUID] then
+        enemy, flags = destGUID, destFlags
+    elseif group[destGUID] or pets[destGUID] then
+        enemy, flags = sourceGUID, sourceFlags
+    end
+    if not GuardianID(enemy) or not PossibleEnemy(enemy,flags) then return end
+    if not pull then
+        if self.lastLootBoss and self.lastLootBoss.encounterID == STONE_GUARD then return true end
+        local name = "The Stone Guard"
+        if type(EJ_GetEncounterInfo) == "function" then
+            local ok, localized = pcall(EJ_GetEncounterInfo,679)
+            if ok and type(localized) == "string" and localized ~= "" then name = localized end
+        end
+        self:SessionEncounterStart(STONE_GUARD, name, session.difficulty, required == 4 and 25 or 10)
+        pull = self.currentEncounter
+        pull.guardianFallback = true
+    end
+    pull.lastGuardianAt = WallTime()
+    self.restoredEncounterEndedSince = nil
+    return true
+end
+
 function ARC:SessionCombatLog(...)
     local session = self.activeSession
     if not session or (session.automatic and self.autoOutsideRaid) then return end
@@ -1491,7 +1615,10 @@ function ARC:SessionCombatLog(...)
     local death = subevent == "UNIT_DIED"
     local evidence = not self.currentEncounter and TRASH_EVIDENCE_EVENTS[subevent]
     local activity = not self.currentEncounter and ACTIVE_EVENTS[subevent]
-    if not death and not evidence and not (activity and self.trashCombatStartedAt) then return end
+    local watchGuardians = session.instanceID == MSV_MAP and
+        (not self.currentEncounter or self.currentEncounter.encounterID == STONE_GUARD)
+    if not death and not evidence and not (activity and self.trashCombatStartedAt)
+        and not (watchGuardians and TRASH_EVIDENCE_EVENTS[subevent]) then return end
     if (subevent == "SWING_MISSED" and select(12, ...) == "EVADE") or
         ((subevent == "SPELL_MISSED" or subevent == "RANGE_MISSED") and select(15, ...) == "EVADE") then return end
     local now = GetTime()
@@ -1501,6 +1628,8 @@ function ARC:SessionCombatLog(...)
         local endedAt = ExpiredTrashEnd(self, now)
         if endedAt then self:EndTrashCombat(endedAt) end
     end
+    if watchGuardians and TrackGuardians(self, session, subevent, sourceGUID, sourceFlags, destGUID, destFlags) then return end
+    if self.currentEncounter and not death then return end
     local sourceFullName, sourceMember, sourceIsPet
     if not death then sourceFullName, sourceMember, sourceIsPet = ResolveCombatMember(session, sourceGUID, sourceName, sourceFlags) end
     local destFullName, destMember, destIsPet
@@ -1570,7 +1699,7 @@ function ARC:SessionCombatLog(...)
         local fullName, member = destFullName, destMember
         if member then
             local state = self.sessionMemberState[fullName]
-            if not state or state.deathKind then return end
+            if not state or state.deathKind or ConfirmedFeignDeath(member, state.unit) then return end
             SuspendTrashMember(fullName, state, now)
             state.dead = true
             state.deathKind = self.currentEncounter and "boss" or (self.trashCombatStartedAt and "trash" or "other")
@@ -1771,7 +1900,7 @@ end
 local function GroupLoot(session)
     local grouped = {}
     for _, entry in ipairs(session.loot or {}) do
-        if not entry.epicOnly or (entry.quality and entry.quality >= 4) then
+        if ReportableLoot(entry) then
             grouped[entry.player] = grouped[entry.player] or {}
             grouped[entry.player][#grouped[entry.player] + 1] = entry
         end
@@ -1782,7 +1911,7 @@ end
 local function LootCounts(loot)
     local boss, bonusItems, bonusEmpty, trash = 0, 0, 0, 0
     for _, entry in ipairs(loot or {}) do
-        if not entry.epicOnly or (entry.quality and entry.quality >= 4) then
+        if ReportableLoot(entry) then
             if entry.bonusResult == "none" then bonusEmpty = bonusEmpty + 1
             elseif entry.sourceType == "trash" then trash = trash + 1
             else boss = boss + 1 end

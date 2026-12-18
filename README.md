@@ -1,9 +1,5 @@
 # ARC — Advanced Raid Check
 
-> **Test build 1.11.0-rc.1** is ready for raid testing. Full raid and ElvUI
-> verification is pending. The [latest stable ZIP](https://github.com/Interacti0n/Advanced-Raid-Check/releases/latest)
-> remains available on GitHub.
-
 ARC is a lightweight raid-readiness addon for World of Warcraft: Mists of
 Pandaria 5.4.8 (`Interface 50400`). It turns ready checks, inspection data and
 raid activity into one clear view, without changing player settings or
@@ -87,7 +83,7 @@ The product name is **Advanced Raid Check**, but technical identifiers remain
 
 ## Version
 
-Current version: **1.11.0-rc.1**
+Current version: **1.11.0**
 
 ## License
 

@@ -86,6 +86,18 @@ On a small screen, scroll a full roster and sort it with the fixed headings.
 Browse an older report during a live raid. **View active session** must bring
 you back to the same recording without ending it. Repeat with ElvUI on and off.
 
+### Raid-specific checks
+
+- At the first Mogu'shan Vaults fight, verify that The Stone Guard is listed
+  once per pull and that the kill appears before Feng. Compare boss and
+  trash time. The guardian fight must not add personal trash inactivity.
+- With a hunter, use Feign Death on safe trash. Verify that death count, dead
+  time and recovery grace do not increase. Compare a subsequent real death
+  and ghost runback if one occurs naturally.
+- Compare Loot and Export with the chat log. Confirm that tier tokens and
+  bonus items remain while Sha Crystal and both legendary quest sigils are
+  absent. Opening an older report should also hide these items.
+
 ## Developer checks
 
 Run the mocked Lua regression suite described in [`../tests/README.md`](../tests/README.md),

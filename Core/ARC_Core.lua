@@ -78,7 +78,7 @@ local ADDON_NAME = ...
 local ARC = {}
 _G.ARC = ARC
 
-ARC.VERSION       = "1.11.0-rc.1"
+ARC.VERSION       = "1.11.0"
 ARC.IS_TEST_BUILD = ARC.VERSION:find("-rc.",1,true) ~= nil
 ARC.NAME          = "Advanced Raid Check"
 ARC.COMM_PREFIX   = "ARC1"                 -- <= 16 chars, addon message prefix

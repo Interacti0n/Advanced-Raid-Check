@@ -271,7 +271,7 @@ sessions for fourteen days and then removes them permanently.
    by players without ARC. Use **Refresh** for a fresh snapshot, **Send** to
    start and **Stop** to cancel remaining messages. Longer tables use
    numbered messages, keeping each player's statistics together.
-5. In a supported chat window, ARC 1.11.0-rc.1 or newer displays one **View report**
+5. In a supported chat window, ARC 1.11.0 or newer displays one **View report**
    link. Click to open a sortable table. Hover a player for all shared columns.
    The progress bar and **Incomplete report** show when messages are missing.
    Received reports stay separate from your history.

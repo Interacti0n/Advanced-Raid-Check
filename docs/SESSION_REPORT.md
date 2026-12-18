@@ -69,6 +69,11 @@ or **Other**. A corpse first seen without a death event contributes observed
 dead time to Other without adding a guessed death. The context describes
 when the player died. It cannot identify the exact cause of death.
 
+ARC skips a hunter's apparent death when the same character's unit flag or
+active Feign Death aura confirms it. This avoids a false death, a false first
+death and an artificial 30-second recovery window. A cast or a zero-second
+interval alone is insufficient. Real deaths and earlier records are retained.
+
 **RC fails** shows failed checks divided by checks observed for that player.
 Each completed check counts once per participant. An offline player, an
 explicit decline or a missing reply each adds one failure. Hover for the
@@ -97,7 +102,7 @@ attempts. `Deaths` is a count and `DeadTime` includes ghost time. `B/T/O`
 marks the optional boss, trash and other breakdown. ARC skips redundant
 all-zero parentheses. A dash means no data.
 
-On ARC 1.11.0-rc.1 or newer the first message becomes **one clickable link** in
+On ARC 1.11.0 or newer the first message becomes **one clickable link** in
 supported chat windows. Click it to open the read-only player table. Click a
 column heading to sort. Use the arrows for more than six statistics. Names
 stay visible across pages. Hover a row for that player's stats across all
@@ -132,6 +137,10 @@ shows time, boss/source, item and variant labels. Hovering the icon opens the
 exact saved item hyperlink; Shift-click inserts that link into chat when the
 client permits it. **Of which bonus** is a subset of the item count. Export
 includes the same loot grouped by player.
+
+Sha Crystal, Sigil of Power and Sigil of Wisdom are excluded by item ID.
+This also applies to the display and export of older sessions without
+deleting the original entries. Tier tokens and other rewards remain visible.
 
 After a recorded boss kill, ARC keeps that boss as the preferred loot source
 until the next encounter starts. Once real trash combat has begun, only items
@@ -273,12 +282,25 @@ enemies, clocks differ significantly, or messages arrive late, reports may
 differ. No observations are exchanged with older versions. Local tracking
 works independently.
 
+## The Stone Guard
+
+In normal and heroic Mogu'shan Vaults, ARC can recognize a pull from a
+hostile combat exchange between the group and a guardian if the encounter
+start is missing. A late start confirms the same attempt. A matching
+encounter end can finish the pull normally. If the end is missing, a kill
+requires distinct deaths of three guardians in 10-player mode or four in
+25-player mode. Loot alone cannot prove that the boss died.
+
+Without an active encounter signal, 12 seconds without guardian activity
+interrupt a fallback attempt. Missing earlier pulls are not reconstructed
+from saved loot. Incomplete combat logs can still miss a guardian.
+
 ## Compatibility and fallbacks
 
 ARC uses the original MoP event arguments delivered with
 `COMBAT_LOG_EVENT_UNFILTERED`, plus `ENCOUNTER_START`/`ENCOUNTER_END`. A private
-server that omits encounter events cannot produce reliable boss pull/kill rows;
-the report says no encounter events were recorded. Attendance and activity
+server that omits encounter events can leave missing boss pull/kill rows.
+The Stone Guard has the specific fallback above. Attendance and activity
 tracking do not require other players to run ARC. Remote durability and other
 owner-only readiness values keep their normal ARC-channel limitations.
 

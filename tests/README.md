@@ -110,6 +110,10 @@ It checks:
   pagination and link eviction.
 - player-grouped session loot, boss attribution, epic-only trash, exact item
   tooltips, bonus-roll sync/deduplication and empty-roll limitations.
+- Stone Guard combat-log recovery on normal and heroic raids, duplicate
+  guardian deaths, native event overlap, silence and reloads.
+- confirmed hunter Feign Death versus real deaths, and cache-independent
+  material filtering for new loot and historical reports.
 - bounded fair metadata retries, exact-link cache invalidation and delayed
   variant tooltips without rescanning resolved loot every second.
 - stale TOC omitting the new module: one startup warning, safe world/inspect
